@@ -12,7 +12,7 @@ DN7 Relay 承担 DN7 数据转发。本地环境已支持 Core V1 会话授权�
 
 ## 构建与测试
 
-在 macOS 或 Linux 上安装 [rustup](https://rustup.rs/)、OpenSSH 服务端工具（含 `sftp-server`）、C 编译工具链和支持 SHA-256 仓库的 Git。[rust-toolchain.toml](rust-toolchain.toml) 固定 Rust 1.100.1，最低支持 1.96.0。
+在 macOS 或 Linux 上安装 [rustup](https://rustup.rs/)、本地测试需要的 Python 3、OpenSSH 服务端工具（含 `sftp-server`）、C 编译工具链和支持 SHA-256 仓库的 Git。[rust-toolchain.toml](rust-toolchain.toml) 固定 Rust 1.100.1，最低支持 1.96.0。
 
 首次准备需要联网，在仓库根目录执行以下命令。
 
@@ -95,6 +95,8 @@ cargo test --frozen -p dn7-relay-lab --test processes
 [文件适配器](src/files/sftp.rs)每次接收一条已认证的 SFTP V3 子系统连接、一份文件授权和预先核准的起始目录。它逐段核对路径、目录权限和原始 UTF-8 名称。它拒绝跟随链接、截断目录或替换已有文件。目标端必须在独立的受限账户内强制隔离文件根目录，并确保没有不受信任的并发写入者。SFTP V3 的路径检查无法代替这些限制，也不能提供下载快照。
 
 每块最多 32 KiB，受远程端声明的限制进一步约束。上传时先独占创建同目录临时文件，完成写入并核对长度，在支持时同步，然后关闭。在提交意图获得确认后，通过 OpenSSH 的硬链接扩展原子创建新文件名。远端缺少该能力时拒绝上传。确认丢失时保留不确定状态，不重试、不删除目标。[回归测试](tests/sftp.rs)通过私有管道直接运行本机 OpenSSH 的 `sftp-server`，包括并发冲突、确认丢失、空文件及跨块数据。此组测试只覆盖 SFTP 层。
+
+一项测试通过 `RLIMIT_FSIZE` 将独立 `sftp-server` 子进程的普通文件上限设为 4 KiB，分别验证达到上限后拒写和一次写入跨过上限。两种情况都不得发布临时文件或改写已有目标。临时文件长度与已确认字节不符时保留待核实。此方法无需写满磁盘，未覆盖特定文件系统的空间分配和延迟刷盘错误。
 
 ## 生产程序
 

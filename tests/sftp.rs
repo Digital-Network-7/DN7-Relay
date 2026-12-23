@@ -64,6 +64,12 @@ impl Fixture {
         g
     }
     fn process(&self) -> (tokio::process::ChildStdout, tokio::process::ChildStdin) {
+        self.spawn_server(None)
+    }
+    fn spawn_server(
+        &self,
+        max_file_bytes: Option<usize>,
+    ) -> (tokio::process::ChildStdout, tokio::process::ChildStdin) {
         let server = [
             "/usr/libexec/sftp-server",
             "/usr/lib/openssh/sftp-server",
@@ -72,7 +78,31 @@ impl Fixture {
         .into_iter()
         .find(|s| Path::new(s).is_file())
         .expect("OpenSSH sftp-server is required");
-        let mut child = Command::new(server)
+        let mut command = if let Some(limit) = max_file_bytes {
+            // Only the disposable child gets this limit. Preserve the SFTP
+            // channel so OpenSSH can return a failed WRITE and accept CLOSE.
+            let mut capped = Command::new("python3");
+            capped
+                .args([
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-c",
+                    r#"
+import os, resource, signal, sys
+limit = int(sys.argv[1])
+resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+os.execv(sys.argv[2], sys.argv[2:])
+"#,
+                ])
+                .arg(limit.to_string())
+                .arg(server);
+            capped
+        } else {
+            Command::new(server)
+        };
+        let mut child = command
             .current_dir(&self.root)
             .arg("-d")
             .arg(&self.root)
@@ -227,6 +257,62 @@ async fn interruption_length_limits_and_changed_file_never_claim_completion() {
     assert_eq!(opened.read(3).await.unwrap(), b"abc");
     fs::write(target, b"more").unwrap();
     assert!(opened.finish().await.is_err());
+}
+
+/// Exercise a remote file-size refusal after acknowledged bytes without
+/// allocating a full disk, changing the parent limits or requiring privileges.
+/// A write crossing the limit may have a short, unacknowledged tail. Never
+/// report that tail as confirmed or delete a file whose size is unexpected.
+#[tokio::test]
+async fn remote_storage_limit_never_publishes_or_overwrites_a_destination() {
+    const LIMIT: usize = 4096;
+    for (first, name, existing) in [(LIMIT, "fresh", false), (LIMIT / 2, "original", true)] {
+        let root = Fixture::new();
+        let target = root.root.join(name);
+        if existing {
+            fs::write(&target, b"keep").unwrap();
+        }
+        let g = root.grant(Operation::Upload, name, (first + LIMIT) as u64);
+        let (r, w) = root.spawn_server(Some(LIMIT));
+        let mut upload = FileSession::new(
+            tokio::io::join(r, w),
+            root.root.to_str().unwrap(),
+            g.clone(),
+        )
+        .await
+        .unwrap()
+        .upload()
+        .await
+        .unwrap();
+        upload.write(vec![1; first]).await.unwrap();
+        assert_eq!(upload.write(vec![2; LIMIT]).await, Err(FileError::Remote));
+        assert_eq!(upload.write(vec![3]).await, Err(FileError::Order));
+        assert_eq!(upload.stage().await, Err(FileError::Order));
+        assert_eq!(upload.publish(&commit(&g)).await, Err(FileError::Order));
+
+        assert_eq!(root.remnants(), 1);
+        let staged = fs::read_dir(&root.root)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|path| path != &target)
+            .unwrap();
+        let actual = fs::read(&staged).unwrap();
+        assert!((first..=LIMIT).contains(&actual.len()));
+        assert_eq!(actual[..first], vec![1; first]);
+        assert!(actual[first..].iter().all(|byte| *byte == 2));
+        if actual.len() == first {
+            upload.cleanup().await.unwrap();
+            assert_eq!(root.remnants(), 0);
+        } else {
+            assert_eq!(upload.cleanup().await, Err(FileError::UnsafeEntry));
+            assert_eq!(fs::read(staged).unwrap(), actual);
+        }
+        if existing {
+            assert_eq!(fs::read(target).unwrap(), b"keep");
+        } else {
+            assert!(!target.exists());
+        }
+    }
 }
 
 #[tokio::test]
