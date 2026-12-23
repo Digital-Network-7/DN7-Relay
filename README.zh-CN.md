@@ -21,7 +21,7 @@ sh scripts/core.sh prepare
 cargo fetch --locked
 ```
 
-[core.lock](core.lock) 固定终端基线 [DN7 Core v0.1.0-rc.1](https://github.com/Digital-Network-7/DN7-Core/tree/v0.1.0-rc.1)、[待命路由 V1 的提交](https://github.com/Digital-Network-7/DN7-Core/blob/da2a7755dfe41e9ff8b3ecaaab4f2d6018ce80e47526023ae3501bd47d46d83e/contracts/route/v1/README.zh-CN.md)和[文件协议 V1 的提交](https://github.com/Digital-Network-7/DN7-Core/tree/70b8294ea89e2c4a35fc8a59418c45137d1853a23de4388cb607bcbdf5c533e9)。`prepare` 核对标注标签、完整 SHA-256 提交号和 main 历史，确认终端协议和公共类型保持不变。还会检查文件与 Agent 协议从文件基线到待命版本之间没有变化。只在 `.deps/DN7-Core-da2a7755dfe4` 不存在时创建检出，保留原有依赖。Cargo 使用带版本号的本地路径，两个包的编译期样例也使用同一个已验证目录。单靠 [Cargo.lock](Cargo.lock) 无法核验这份代码的提交号。
+[core.lock](core.lock) 固定终端基线 [DN7 Core v0.1.0-rc.1](https://github.com/Digital-Network-7/DN7-Core/tree/v0.1.0-rc.1)、[待命路由 V1 的提交](https://github.com/Digital-Network-7/DN7-Core/blob/da2a7755dfe41e9ff8b3ecaaab4f2d6018ce80e47526023ae3501bd47d46d83e/contracts/route/v1/README.zh-CN.md)和[文件协议 V1 的提交](https://github.com/Digital-Network-7/DN7-Core/tree/70b8294ea89e2c4a35fc8a59418c45137d1853a23de4388cb607bcbdf5c533e9)。`prepare` 核对标注标签、完整 SHA-256 提交号和 main 历史，确认终端协议和公共类型保持不变。还会验证[用量协议 V1](https://github.com/Digital-Network-7/DN7-Core/blob/b490690921df0f281dbf497d047885e68602767a8d055fadb4de848289702057/contracts/metering/v1/README.zh-CN.md) 所在提交没有更改已锁定的文件、Agent 和待命路由定义。只在 `.deps/DN7-Core-b490690921df` 不存在时创建检出，保留原有依赖。Cargo 使用带版本号的本地路径，两个包的编译期样例也使用同一个已验证目录。单靠 [Cargo.lock](Cargo.lock) 无法核验这份代码的提交号。
 
 工具链与依赖缓存完成后，可离线执行以下检查。多进程测试需要有权限监听和连接本机回环端口。
 

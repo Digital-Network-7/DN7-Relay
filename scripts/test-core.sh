@@ -20,6 +20,7 @@ core=$(sed -n 's@^dn7-protocol = { path = "\(\.deps/DN7-Core-[a-f0-9]*\)/crates/
 base=$(sed -n 's/^commit=//p' core.lock)
 transfer=$(sed -n 's/^transfer_commit=//p' core.lock)
 route=$(sed -n 's/^route_commit=//p' core.lock)
+meter=$(sed -n 's/^metering_commit=//p' core.lock)
 git init --quiet --bare --object-format=sha256 mirror
 git -C mirror fetch --quiet --no-tags "file://$source_dir/$core" "$ref:$ref" refs/remotes/origin/main:refs/heads/main
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$PWD/mirror.insteadOf" GIT_CONFIG_VALUE_0="$repo"
@@ -64,6 +65,10 @@ sed "s/^transfer_commit=.*/transfer_commit=$base/" "$source_dir/core.lock" >core
 reject check 'missing Transfer V1'
 sed "s/^route_commit=.*/route_commit=$transfer/" "$source_dir/core.lock" >core.lock
 reject check 'missing Route V1'
+sed "s/^metering_commit=.*/metering_commit=$route/" "$source_dir/core.lock" >core.lock
+reject check 'missing Metering V1'
+sed 's/^metering_protocol=.*/metering_protocol=V2/' "$source_dir/core.lock" >core.lock
+reject check core.lock
 cp "$source_dir/core.lock" .
 
 printf 'local edits\n' >>"$core/README.md"
@@ -88,7 +93,9 @@ git -C "$core" checkout --quiet --detach "$wrong"
 reject prepare 'HEAD differs'
 [ "$(git -C "$core" rev-parse HEAD)" = "$wrong" ]
 git -C mirror fetch --quiet --no-tags "file://$PWD/$core" HEAD
-git -C "$core" checkout --quiet --detach "$route"
+git -C "$core" checkout --quiet --detach "$meter"
+sed "s/^metering_commit=.*/metering_commit=$wrong/" "$source_dir/core.lock" >core.lock
+reject check 'descend from the route baseline'
 sed "s/^route_commit=.*/route_commit=$wrong/" "$source_dir/core.lock" >core.lock
 reject check 'descend from the transfer baseline'
 sed "s/^transfer_commit=.*/transfer_commit=$wrong/" "$source_dir/core.lock" >core.lock
