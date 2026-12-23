@@ -15,6 +15,9 @@ pub enum Input {
 
 pub enum Output {
     Data(Bytes),
+    /// Remote exit or EOF observed. Cancel all input while draining
+    /// remaining output within one absolute close deadline.
+    Finishing,
     Exit(Option<u32>),
 }
 
@@ -36,21 +39,64 @@ pub trait PtyWriter: Send {
     fn write(&mut self, item: Input) -> impl Future<Output = Outcome<()>> + Send;
 }
 
-// Core accounts for queued and in-flight bytes together. Each resize is
-// coalesced only with the immediately preceding resize, never across input.
+// Each resize is coalesced only with its immediate predecessor. Bound
+// metadata separately from Core's byte credit, including one-byte inputs
+// interleaved with window changes. Each data run owns its compact storage.
+const COMMAND_LIMIT: usize = 512;
+const EXIT_GRACE: Duration = Duration::from_secs(5);
+
+enum Pending {
+    Data(Vec<u8>),
+    Resize(TerminalSize),
+}
+
 #[derive(Default)]
 struct InputQueue {
-    commands: VecDeque<Input>,
+    commands: VecDeque<Pending>,
+    finished: bool,
 }
 impl InputQueue {
-    fn push(&mut self, item: Input) {
-        if let Input::Resize(size) = item
-            && let Some(Input::Resize(prev)) = self.commands.back_mut()
-        {
-            *prev = size;
-            return;
+    fn append(&mut self, item: Pending) -> Outcome<()> {
+        if self.commands.len() >= COMMAND_LIMIT {
+            return Err(ErrorCode::TerminalSlowConsumer);
         }
         self.commands.push_back(item);
+        Ok(())
+    }
+    fn resize(&mut self, size: TerminalSize) -> Outcome<()> {
+        if self.finished {
+            return Ok(());
+        }
+        if let Some(Pending::Resize(prev)) = self.commands.back_mut() {
+            *prev = size;
+            return Ok(());
+        }
+        self.append(Pending::Resize(size))
+    }
+    fn data(&mut self, bytes: &[u8]) -> Outcome<()> {
+        if self.finished || bytes.is_empty() {
+            return Ok(());
+        }
+        if bytes.len() > MAX_BINARY_BYTES {
+            return Err(ProtocolInvalidState);
+        }
+        if let Some(Pending::Data(prev)) = self.commands.back_mut()
+            && bytes.len() <= MAX_BINARY_BYTES - prev.len()
+        {
+            prev.extend_from_slice(bytes);
+            return Ok(());
+        }
+        self.append(Pending::Data(bytes.to_vec()))
+    }
+    fn next(&mut self) -> Option<Input> {
+        self.commands.pop_front().map(|item| match item {
+            Pending::Data(data) => Input::Data(data.into()),
+            Pending::Resize(size) => Input::Resize(size),
+        })
+    }
+    fn finish(&mut self) {
+        self.finished = true;
+        self.commands.clear();
     }
 }
 
@@ -131,18 +177,16 @@ impl Owner {
                     .map_err(|_| ProtocolInvalidState)?;
                 match msg {
                     Client::Close(_) => self.closing = true,
-                    Client::Resize(size) => queue.push(Input::Resize(size)),
+                    Client::Resize(size) => queue.resize(size)?,
                     Client::Ack(_) => {}
                     Client::Attach(_) => return Err(ProtocolInvalidState),
                 }
             }
-            Message::Binary(data) if !data.is_empty() => {
+            Message::Binary(data) if !data.is_empty() && !queue.finished => {
                 self.machine
                     .receive_input(data.len())
                     .map_err(|_| ProtocolInvalidState)?;
-                // Compact the slice so many small messages cannot retain an
-                // entire transport buffer per queued byte.
-                queue.push(Input::Data(Bytes::copy_from_slice(&data)));
+                queue.data(&data)?;
             }
             Message::Binary(_) | Message::Ping(_) | Message::Pong(_) => {}
             _ => return Err(ProtocolInvalidState),
@@ -173,6 +217,7 @@ impl Owner {
         let mut renewals = FuturesUnordered::new();
         let mut output_stall: Option<Instant> = None;
         let mut input_stall: Option<Instant> = None;
+        let mut finish_by: Option<Instant> = None;
         loop {
             let g = self.grant.as_ref().ok_or(AuthInvalidGrant)?;
             self.deadline = g.expires;
@@ -180,7 +225,7 @@ impl Owner {
             self.check()?;
 
             if to_ssh.is_empty()
-                && let Some(item) = queue.commands.pop_front()
+                && let Some(item) = queue.next()
             {
                 input_stall = Some(Instant::now() + STALL);
                 to_ssh.push(write_input(
@@ -212,6 +257,9 @@ impl Owner {
                     }
                 }
                 _ = sleep_until(self.deadline) => return Err(AuthInvalidGrant),
+                _ = sleep_until(finish_by.unwrap_or(self.deadline)), if finish_by.is_some() => {
+                    return Err(RelayUnavailable);
+                }
                 _ = sleep_until(stall.unwrap_or(self.deadline)), if stall.is_some() => {
                     return Err(ErrorCode::TerminalSlowConsumer);
                 }
@@ -264,6 +312,13 @@ impl Owner {
                             }
                             early = bytes;
                         }
+                        Output::Finishing => {
+                            finish_by.get_or_insert_with(|| Instant::now() + EXIT_GRACE);
+                            queue.finish();
+                            input_stall = None;
+                            to_ssh.clear();
+                            writer = None;
+                        }
                         Output::Exit(code) => return Ok(code),
                     },
                 }
@@ -280,13 +335,49 @@ mod tests {
     fn resize_order_around_binary_input_is_stable() {
         let mut queue = InputQueue::default();
         for cols in 1..=100 {
-            queue.push(Input::Resize(TerminalSize::try_new(cols, 27).unwrap()));
+            queue
+                .resize(TerminalSize::try_new(cols, 27).unwrap())
+                .unwrap();
         }
-        queue.push(Input::Data(Bytes::from_static(b"\x03")));
-        queue.push(Input::Resize(TerminalSize::try_new(91, 27).unwrap()));
+        queue.data(&[3]).unwrap();
+        queue
+            .resize(TerminalSize::try_new(91, 27).unwrap())
+            .unwrap();
         assert_eq!(queue.commands.len(), 3);
-        assert!(matches!(queue.commands.pop_front(), Some(Input::Resize(s)) if s.cols()==100));
-        assert!(matches!(queue.commands.pop_front(), Some(Input::Data(b)) if b.as_ref()==b"\x03"));
-        assert!(matches!(queue.commands.pop_front(), Some(Input::Resize(s)) if s.cols()==91));
+        assert!(matches!(queue.next(), Some(Input::Resize(s)) if s.cols()==100));
+        assert!(matches!(queue.next(), Some(Input::Data(b)) if b.as_ref()==[3]));
+        assert!(matches!(queue.next(), Some(Input::Resize(s)) if s.cols()==91));
+    }
+
+    #[test]
+    fn single_byte_bursts_use_bounded_runs_and_preserve_every_byte() {
+        let mut queue = InputQueue::default();
+        let bytes = (0..MAX_BINARY_BYTES * 2)
+            .map(|n| n as u8)
+            .collect::<Vec<_>>();
+        for b in &bytes {
+            queue.data(std::slice::from_ref(b)).unwrap();
+        }
+        assert_eq!(queue.commands.len(), 2);
+        for chunk in bytes.chunks(MAX_BINARY_BYTES) {
+            assert!(matches!(queue.next(),Some(Input::Data(data)) if data==chunk));
+        }
+        assert!(queue.next().is_none());
+    }
+
+    #[test]
+    fn alternating_frames_have_a_hard_command_limit_and_freeze_on_exit() {
+        let mut queue = InputQueue::default();
+        let size = TerminalSize::try_new(137, 43).unwrap();
+        for _ in 0..COMMAND_LIMIT / 2 {
+            queue.data(&[1]).unwrap();
+            queue.resize(size).unwrap();
+        }
+        assert_eq!(queue.data(&[1]), Err(ErrorCode::TerminalSlowConsumer));
+        assert_eq!(queue.commands.len(), COMMAND_LIMIT);
+        queue.finish();
+        queue.resize(size).unwrap();
+        queue.data(&[3]).unwrap();
+        assert!(queue.next().is_none());
     }
 }

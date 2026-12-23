@@ -198,9 +198,7 @@ impl<P: Policy> Target for Ssh<P> {
 pub struct Reader {
     _session: Authenticated,
     channel: ChannelReadHalf,
-    exit_code: Option<u32>,
-    eof: bool,
-    end_by: Option<tokio::time::Instant>,
+    stream: RemoteStream,
 }
 pub struct Writer(ChannelWriteHalf<client::Msg>);
 
@@ -257,9 +255,7 @@ impl Connection for Authenticated {
             reader: Reader {
                 _session: self,
                 channel: reader,
-                exit_code: None,
-                eof: false,
-                end_by: None,
+                stream: RemoteStream::default(),
             },
             writer: Writer(writer),
             early: early.freeze(),
@@ -267,39 +263,57 @@ impl Connection for Authenticated {
     }
 }
 
+// SSH orders the data stream but permits a process result before EOF and
+// trailing output. Freeze input on the first notice. The session owner runs
+// the deadline even if a full output window prevents further channel reads.
+enum Termination {
+    Status(u32),
+    Signal,
+}
+#[derive(Default)]
+struct RemoteStream {
+    result: Option<Termination>,
+    eof: bool,
+}
+impl RemoteStream {
+    fn exit(&self) -> Output {
+        Output::Exit(match self.result {
+            Some(Termination::Status(code)) => Some(code),
+            _ => None,
+        })
+    }
+    fn receive(&mut self, next: Option<ChannelMsg>) -> Result<Option<Output>> {
+        match next {
+            Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. })
+                if !self.eof =>
+            {
+                Ok((!data.is_empty()).then_some(Output::Data(data)))
+            }
+            Some(ChannelMsg::ExitStatus { exit_status }) if self.result.is_none() => {
+                self.result = Some(Termination::Status(exit_status));
+                Ok(Some(Output::Finishing))
+            }
+            Some(ChannelMsg::ExitSignal { .. }) if self.result.is_none() => {
+                self.result = Some(Termination::Signal);
+                Ok(Some(Output::Finishing))
+            }
+            Some(ChannelMsg::Eof) if !self.eof => {
+                self.eof = true;
+                Ok(Some(Output::Finishing))
+            }
+            Some(ChannelMsg::Close) => Ok(Some(self.exit())),
+            None if self.eof && self.result.is_some() => Ok(Some(self.exit())),
+            Some(ChannelMsg::WindowAdjusted { .. } | ChannelMsg::XonXoff { .. }) => Ok(None),
+            _ => Err(RelayUnavailable),
+        }
+    }
+}
+
 impl PtyReader for Reader {
     async fn read(&mut self) -> Result<Output> {
         loop {
-            let next = if let Some(deadline) = self.end_by {
-                tokio::time::timeout_at(deadline, self.channel.wait())
-                    .await
-                    .map_err(|_| RelayUnavailable)?
-            } else {
-                self.channel.wait().await
-            };
-            match next {
-                Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. })
-                    if !self.eof =>
-                {
-                    if !data.is_empty() {
-                        return Ok(Output::Data(data));
-                    }
-                }
-                Some(ChannelMsg::ExitStatus { exit_status }) if self.exit_code.is_none() => {
-                    self.exit_code = Some(exit_status);
-                }
-                Some(ChannelMsg::Eof) => {
-                    self.eof = true;
-                    self.end_by.get_or_insert_with(|| {
-                        tokio::time::Instant::now() + Duration::from_secs(5)
-                    });
-                }
-                Some(ChannelMsg::Close) => return Ok(Output::Exit(self.exit_code)),
-                None if self.eof && self.exit_code.is_some() => {
-                    return Ok(Output::Exit(self.exit_code));
-                }
-                Some(ChannelMsg::WindowAdjusted { .. } | ChannelMsg::XonXoff { .. }) => continue,
-                _ => return Err(RelayUnavailable),
+            if let Some(output) = self.stream.receive(self.channel.wait().await)? {
+                return Ok(output);
             }
         }
     }
@@ -315,5 +329,74 @@ impl PtyWriter for Writer {
             }
         }
         .map_err(|_| RelayUnavailable)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_result_freezes_input_but_preserves_trailing_output() {
+        let mut stream = RemoteStream::default();
+        let notice = ChannelMsg::ExitStatus { exit_status: 7 };
+        assert!(matches!(
+            stream.receive(Some(notice)),
+            Ok(Some(Output::Finishing))
+        ));
+        let bytes = ChannelMsg::Data {
+            data: vec![5, 6].into(),
+        };
+        assert!(
+            matches!(stream.receive(Some(bytes)),Ok(Some(Output::Data(bytes))) if bytes.as_ref()==[5,6])
+        );
+        assert!(matches!(
+            stream.receive(Some(ChannelMsg::Close)),
+            Ok(Some(Output::Exit(Some(7))))
+        ));
+    }
+    #[test]
+    fn signals_finish_without_fabricating_an_exit_code() {
+        let mut stream = RemoteStream::default();
+        let signal = ChannelMsg::ExitSignal {
+            signal_name: russh::Sig::TERM,
+            core_dumped: false,
+            error_message: String::new(),
+            lang_tag: String::new(),
+        };
+        assert!(matches!(
+            stream.receive(Some(signal)),
+            Ok(Some(Output::Finishing))
+        ));
+        assert!(matches!(
+            stream.receive(Some(ChannelMsg::Eof)),
+            Ok(Some(Output::Finishing))
+        ));
+        assert!(matches!(stream.receive(None), Ok(Some(Output::Exit(None)))));
+    }
+    #[test]
+    fn conflicting_status_or_data_after_eof_is_rejected() {
+        let mut stream = RemoteStream::default();
+        assert!(stream.receive(None).is_err());
+        stream.receive(Some(ChannelMsg::Eof)).unwrap();
+        assert!(
+            stream
+                .receive(Some(ChannelMsg::Data {
+                    data: vec![1].into()
+                }))
+                .is_err()
+        );
+        stream
+            .receive(Some(ChannelMsg::ExitStatus { exit_status: 3 }))
+            .unwrap();
+        assert!(
+            stream
+                .receive(Some(ChannelMsg::ExitStatus { exit_status: 0 }))
+                .is_err()
+        );
+        assert!(matches!(
+            stream.receive(Some(ChannelMsg::Close)),
+            Ok(Some(Output::Exit(Some(3))))
+        ));
     }
 }

@@ -14,6 +14,8 @@ struct State {
     writes: AtomicUsize,
     released: AtomicUsize,
     blocked: Notify,
+    ending: Notify,
+    interrupted: Notify,
 }
 #[derive(Clone, Default)]
 struct Slow {
@@ -47,7 +49,8 @@ impl Connection for Slow {
 impl PtyReader for Remote {
     async fn read(&mut self) -> Result<Output, ErrorCode> {
         if !self.0.stream {
-            return std::future::pending().await;
+            self.0.state.ending.notified().await;
+            return Ok(Output::Finishing);
         }
         let value = self.0.state.reads.fetch_add(1, SeqCst) as u8;
         Ok(Output::Data(vec![value; MAX_BINARY_BYTES].into()))
@@ -56,6 +59,13 @@ impl PtyReader for Remote {
 impl PtyWriter for Slow {
     async fn write(&mut self, _: Input) -> Result<(), ErrorCode> {
         self.state.writes.fetch_add(1, SeqCst);
+        struct Interrupted(Arc<State>);
+        impl Drop for Interrupted {
+            fn drop(&mut self) {
+                self.0.interrupted.notify_one();
+            }
+        }
+        let _guard = Interrupted(self.state.clone());
         self.state.blocked.notify_one();
         std::future::pending().await
     }
@@ -197,4 +207,102 @@ async fn drain_during_pending_setup_never_opens_a_target() {
     .await
     .unwrap();
     assert_eq!(rig.counts(), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn remote_process_exit_stops_input_and_bounds_the_wait_for_channel_close() {
+    let rig = Rig::with_target(Fault::None, Duration::from_secs(60), Slow::default()).await;
+    let (mut socket, _) = rig.open(&rig.ticket("exit-hang")).await;
+    assert!(matches!(event(&mut socket).await, Reply::Ready(_)));
+    let state = &rig.target.state;
+    socket.send(Message::binary(vec![1])).await.unwrap();
+    timeout(Duration::from_secs(2), state.blocked.notified())
+        .await
+        .unwrap();
+    socket.send(Message::binary(vec![2])).await.unwrap();
+    state.ending.notify_one();
+    timeout(Duration::from_secs(2), state.interrupted.notified())
+        .await
+        .unwrap();
+    // A second notice (EOF after exit status) must not restart the grace period.
+    sleep(Duration::from_secs(2)).await;
+    state.ending.notify_one();
+    socket.send(Message::binary(vec![3])).await.unwrap();
+    let reply = timeout(Duration::from_secs(4), event(&mut socket))
+        .await
+        .unwrap();
+    assert!(matches!(reply,Reply::Error(e) if e.payload.code()==ErrorCode::RelayUnavailable));
+    assert_eq!(state.writes.load(SeqCst), 1);
+    assert_eq!(state.released.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn alternating_one_byte_inputs_and_resizes_exhaust_only_this_command_queue() {
+    let rig = Rig::with_target(Fault::None, Duration::from_secs(60), Slow::default()).await;
+    let (mut socket, _) = rig.open(&rig.ticket("fragmented")).await;
+    assert!(matches!(event(&mut socket).await, Reply::Ready(_)));
+    socket.send(Message::binary(vec![1])).await.unwrap();
+    timeout(Duration::from_secs(2), rig.target.state.blocked.notified())
+        .await
+        .unwrap();
+    let resize = Client::Resize(TerminalSize::try_new(121, 35).unwrap());
+    let frame =
+        Message::text(String::from_utf8(terminal::encode_client(&resize).unwrap()).unwrap());
+    for _ in 0..256 {
+        socket.feed(Message::binary(vec![2])).await.unwrap();
+        socket.feed(frame.clone()).await.unwrap();
+    }
+    socket.send(Message::binary(vec![3])).await.unwrap();
+    assert!(
+        matches!(event(&mut socket).await,Reply::Error(e) if e.payload.code()==ErrorCode::TerminalSlowConsumer)
+    );
+    assert_eq!(rig.target.state.writes.load(SeqCst), 1);
+    assert_eq!(rig.target.state.released.load(SeqCst), 1);
+    let (mut clean, _) = rig.open(&rig.ticket("clean")).await;
+    assert!(matches!(event(&mut clean).await, Reply::Ready(_)));
+    close(&mut clean).await;
+    assert_eq!(rig.target.state.released.load(SeqCst), 2);
+}
+
+#[tokio::test]
+async fn real_stall_deadline_covers_both_directions_and_keeps_control_live() {
+    // A real monotonic clock exercises control heartbeats and renewal while
+    // each PTY is stalled. Both directions share a single wall-clock wait.
+    async fn stalled(stream: bool) {
+        let rig = Rig::with_target(
+            Fault::None,
+            Duration::from_secs(12),
+            Slow {
+                stream,
+                ..Default::default()
+            },
+        )
+        .await;
+        let (mut socket, _) = rig.open(&rig.ticket("stall-deadline")).await;
+        assert!(matches!(event(&mut socket).await, Reply::Ready(_)));
+        if stream {
+            for n in 0..OUTPUT_WINDOW_BYTES as usize / MAX_BINARY_BYTES {
+                frame(&mut socket, n as u8, MAX_BINARY_BYTES).await;
+            }
+        } else {
+            socket.send(Message::binary(vec![1])).await.unwrap();
+            timeout(Duration::from_secs(2), rig.target.state.blocked.notified())
+                .await
+                .unwrap();
+        }
+        let now = Instant::now();
+        let next = timeout(Duration::from_secs(38), socket.next())
+            .await
+            .unwrap();
+        let Some(Ok(Message::Text(raw))) = next else {
+            panic!("expected terminal error")
+        };
+        let reply = terminal::decode_relay(raw.as_bytes()).unwrap();
+        assert!(
+            matches!(reply,Reply::Error(e) if e.payload.code()==ErrorCode::TerminalSlowConsumer)
+        );
+        assert!(now.elapsed() >= Duration::from_secs(27));
+        assert_eq!(rig.target.state.released.load(SeqCst), 1);
+    }
+    tokio::join!(stalled(true), stalled(false));
 }
