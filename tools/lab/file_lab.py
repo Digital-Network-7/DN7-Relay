@@ -129,7 +129,7 @@ class FileLab:
                 config.write_bytes(original)
         print("Verified independently altered file enrollment is refused before boot", flush=True)
 
-    def ready(self, api, ids):
+    def role_ready(self):
         with closing(HTTPConnection(LOOPBACK, self.admin, timeout=1)) as http:
             try:
                 http.request("GET", "/readyz")
@@ -137,6 +137,11 @@ class FileLab:
                     return False
             except OSError:
                 return False
+        return True
+
+    def ready(self, api, ids):
+        if not self.role_ready():
+            return False
         items = api.call("GET", "transfers/capabilities", 200)["items"]
         return (len(items) == 1 and items[0]["device_id"] == ids["device_id"]
                 and items[0]["identity_id"] == ids["identity_id"]

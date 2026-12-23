@@ -151,3 +151,17 @@ During the second upload, stop at the hard limit while the request body is incom
 ## Capacity and recovery
 
 The [mixed-load driver](load/README.md) runs 1 to 32 fixed PTYs with simultaneous SFTP transfers on a private Server and two local Relay processes. See the [measured results and limitations](load/RESULTS.md) before choosing a test profile.
+
+## Owner confirmation and withdrawal
+
+Use the [review-enabled Server](https://github.com/Digital-Network-7/DN7-Server/blob/3b55d1f90dde8b152de7ce9f72a14bb639e17f2aaee6f65b863a606f87c8793e/docs/host-keys.md) and Node 24. The [review exercise](host_key_lab.py) compares the proposed fingerprint with the key generated in this isolated fixture. Both roles refuse new grants until the owner confirms. It also checks a stale version, a mismatched profile and a second confirmation after withdrawal.
+
+```sh
+npm ci --prefix tools/lab/load --ignore-scripts --no-audit --no-fund
+python3 -B tools/lab/integrated.py --check --files --host-keys --server "$server"
+python3 -B tools/lab/integrated.py --check --files --host-keys --metered --server "$server"
+```
+
+With a live PTY and a partially streamed upload, one withdrawal closes the terminal and prevents file publication. Only the identified staging file may remain. The test checks retirement of unused tickets, resource release and fresh access after a new confirmation. The metered run also checks exact bidirectional payload totals and release of all reservations.
+
+For a browser test omit `--check`. The temporary browser fixture includes the expected fingerprint in its private account file, separately from the Server response. In a real deployment, obtain the fingerprint from a trusted source independent of the proposed value.

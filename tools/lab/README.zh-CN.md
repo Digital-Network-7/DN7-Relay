@@ -151,3 +151,17 @@ python3 -B tools/lab/integrated.py --check --files --metered --node-budget --ser
 ## 容量与资源回收
 
 [混合负载工具](load/README.zh-CN.md)使用独立的 Server 与两个本地 Relay 进程，同时运行 1 至 32 个固定程序终端和双向 SFTP 传输。选择测试档位前请阅读[实测结果和局限](load/RESULTS.zh-CN.md)。
+
+## 所有者确认及撤回 SSH 主机密钥
+
+使用[支持复核的 Server](https://github.com/Digital-Network-7/DN7-Server/blob/3b55d1f90dde8b152de7ce9f72a14bb639e17f2aaee6f65b863a606f87c8793e/docs/host-keys.zh-CN.md) 与 Node 24。[复核测试](host_key_lab.py)将提议指纹与隔离环境本次生成的密钥比对。确认前两种角色都必须拒绝签发。测试也覆盖旧版本、目标不符和撤回后的再次确认。
+
+```sh
+npm ci --prefix tools/lab/load --ignore-scripts --no-audit --no-fund
+python3 -B tools/lab/integrated.py --check --files --host-keys --server "$server"
+python3 -B tools/lab/integrated.py --check --files --host-keys --metered --server "$server"
+```
+
+在终端交互中、上传只传了一部分时撤回一次，要求关闭终端并阻止文件发布。仅允许保留能按任务标识归属的暂存文件。测试继续核对未用票失效、资源释放和重新确认后的新授权。启用在线计量时，额外核对双向净载荷字节数与预留归零。
+
+浏览器联调时去掉 `--check`。临时浏览器环境从本次生成的密钥独立取得预期指纹，写入私有账号文件。实际使用时需要从独立可信来源确认指纹。

@@ -50,7 +50,7 @@ class Browser:
             response = http.getresponse()
             body = response.read(65537)
             if len(body) > 65536 or response.status != status:
-                raise RuntimeError(f"unexpected {method} {path} response ({response.status})")
+                raise RuntimeError(f"unexpected {method} response ({response.status})")
             result = json.loads(body) if body else None
             if path in ("auth/register", "auth/login"):
                 self.headers.update({
@@ -91,7 +91,7 @@ def start_server(stack, server, data, port, policy=None, files=None, meter=None,
 
 
 def configure_workspace(stack, server, work, source, port, credentials, file_bins=None,
-                        meter=None, budget=None):
+                        meter=None, budget=None, host_keys=False):
     data = work / "data"
     data.mkdir()
     api = start_server(stack, server, data, port)
@@ -131,6 +131,8 @@ def configure_workspace(stack, server, work, source, port, credentials, file_bin
                   bindings=[dict(**binding, owner_id=user["id"], host=LOCALHOST,
                                  identity_version=identity["version"], kind=identity["kind"],
                                  algorithm="ssh-ed25519")])
+    if host_keys:
+        policy["bindings"][0]["require_owner_confirmation"] = True
     (server_dir / "relay.json").write_text(json.dumps(policy))
     pub = (source / "test-user.key.pub").read_text().strip()
     admission = dict(**enrollment, bindings=[dict(**binding, public_key=pub)])
@@ -147,6 +149,10 @@ def configure_workspace(stack, server, work, source, port, credentials, file_bin
         from file_lab import FileLab
         files = FileLab(stack, work, file_bins, source, client, policy, admission)
         account["transfer_origin"] = files.origin
+    if host_keys:
+        # Test driver only. The app receives the public fingerprint through
+        # the owner API and must match this independent fixture reference.
+        account["expected_host_fingerprint"] = target["fingerprint"]
     (client / "account.json").write_text(json.dumps(account))
     if meter:
         from metering_lab import enroll
@@ -232,7 +238,11 @@ def main():
     parser.add_argument("--metered", action="store_true", help="require live server accounting")
     parser.add_argument("--meter-loss", action="store_true", help="end the test authority mid-upload")
     parser.add_argument("--node-budget", action="store_true", help="check operator drain and hard stop")
+    parser.add_argument("--host-keys", action="store_true", help="require SSH host key confirmation")
     args = parser.parse_args()
+    if args.host_keys and (not args.files or args.paced or args.limit_check or args.long_run
+                           or args.node_budget or args.meter_loss):
+        parser.error("--host-keys requires --files, optionally --check and --metered")
     if args.node_budget and (not args.check or not args.metered or args.long_run or args.meter_loss):
         parser.error("--node-budget requires --check --files --metered without --long-run or --meter-loss")
     if args.meter_loss and (not args.check or not args.metered or args.long_run):
@@ -269,7 +279,7 @@ def main():
             budget = NodeBudget(work)
         node, client, ids, api, files = configure_workspace(
             stack, args.server.resolve(), work, root, port, credentials,
-            bindir if args.files else None, meter, budget)
+            bindir if args.files else None, meter, budget, args.host_keys)
         if args.paced:
             from pacing_lab import configure_pacing, verify_pacing
             configure_pacing(node, files)
@@ -308,12 +318,20 @@ def main():
                 if any(p.poll() is not None for p in children) or time.monotonic() > deadline:
                     raise RuntimeError("workspace did not become ready")
                 if ready(admin, ssh):
+                    if args.host_keys:
+                        if files.role_ready():
+                            break
+                        time.sleep(0.05)
+                        continue
                     items = api.call("GET", "sessions/capabilities", 200)["items"]
                     if (len(items) == 1 and items[0]["device_id"] == ids["device_id"]
                             and (files is None or files.ready(api, ids))):
                         break
                 time.sleep(0.05)
-            if budget:
+            if args.host_keys and args.check:
+                from host_key_lab import exercise_review
+                exercise_review(stack, api, ids, client, admin, files, bool(meter))
+            elif budget:
                 budget.exercise(api, ids, files,
                                 lambda: exercise_terminal(api, ids, bindir, client, admin), relays)
             elif args.meter_loss:
