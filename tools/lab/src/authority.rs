@@ -257,6 +257,13 @@ impl Lab {
     pub async fn run(self) -> Result<()> {
         let control = TcpListener::bind(self.control).await?;
         let api = TcpListener::bind(self.api).await?;
+        self.run_bound(control, api).await
+    }
+    /// Adopt reserved loopback ports for parallel in-process tests.
+    pub async fn run_bound(self, control: TcpListener, api: TcpListener) -> Result<()> {
+        if control.local_addr()? != self.control || api.local_addr()? != self.api {
+            return Err("listener differs from lab configuration".into());
+        }
         let http = https(api, self.web_tls, self.router);
         tokio::pin!(http);
         let service = Arc::new(self.service);

@@ -93,22 +93,31 @@ impl<T: dn7_relay::session::Target> Rig<T> {
             drain: runtime::Drain::default(),
             api: lab.routes(),
         };
-        drop(sockets);
-        rig.tasks.spawn(lab.run());
-        rig.tasks.spawn(runtime::run_with_drain(
+        // Never drop a reserved port before the listener takes ownership.
+        let [terminal, admin, control, api] = sockets.map(|socket| {
+            socket.set_nonblocking(true).unwrap();
+            tokio::net::TcpListener::from_std(socket).unwrap()
+        });
+        rig.tasks.spawn(lab.run_bound(control, api));
+        rig.tasks.spawn(runtime::run_bound(
             rig.cfg.clone(),
             tls::Identity::load(&rig.dir).unwrap(),
             rig.target.clone(),
             rig.drain.clone(),
             rig.books.clone(),
+            terminal,
+            admin,
         ));
         rig.wait_epoch(0).await;
         rig
     }
-    async fn wait_epoch(&self, old: u64) {
+    async fn wait_epoch(&mut self, old: u64) {
         timeout(Duration::from_secs(6), async {
             while self.issuer.lock().unwrap().current_epoch().unwrap_or(0) <= old {
-                sleep(Duration::from_millis(15)).await;
+                tokio::select! {
+                    _ = sleep(Duration::from_millis(15))=>{},
+                    event = self.tasks.join_next()=>panic!("test service stopped before registering: {event:?}"),
+                }
             }
         })
         .await
@@ -299,7 +308,7 @@ async fn fatal_unassociated_error_ends_previous_generation() {
 }
 
 async fn fatal_error(fault: Fault) {
-    let rig = Rig::start(fault, Duration::from_secs(60)).await;
+    let mut rig = Rig::start(fault, Duration::from_secs(60)).await;
     // Neither an unfinished TLS client nor an upgraded browser that has
     // not attached can continue using an obsolete control generation.
     use tokio::io::AsyncReadExt;
@@ -388,4 +397,26 @@ async fn renewal_with_lost_reply_cannot_extend_the_local_lease() {
     .await
     .unwrap();
     assert_eq!(rig.counts(), (1, 1, 1));
+}
+
+#[tokio::test]
+async fn concurrent_starts_keep_all_four_listener_addresses_reserved() {
+    let rigs = futures_util::future::join_all(
+        (0..6).map(|_| Rig::start(Fault::None, Duration::from_secs(60))),
+    )
+    .await;
+    let mut addresses = std::collections::HashSet::new();
+    for rig in &rigs {
+        let api: std::net::SocketAddr = std::fs::read_to_string(rig.dir.join("api.addr"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        for addr in [rig.cfg.terminal, rig.cfg.admin, rig.cfg.control, api] {
+            assert!(addresses.insert(addr));
+            assert_eq!(
+                TcpListener::bind(addr).unwrap_err().kind(),
+                std::io::ErrorKind::AddrInUse
+            );
+        }
+    }
 }

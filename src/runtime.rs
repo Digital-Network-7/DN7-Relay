@@ -131,6 +131,24 @@ pub async fn run_with_drain<T: Target>(
     settings.validate()?;
     let public = TcpListener::bind(settings.terminal).await?;
     let admin = TcpListener::bind(settings.admin).await?;
+    run_bound(settings, identity, target, drain, books, public, admin).await
+}
+
+/// Use existing listeners without giving up their reservations between
+/// address selection and startup. The configured endpoints remain binding.
+pub async fn run_bound<T: Target>(
+    settings: Settings,
+    identity: Identity,
+    target: T,
+    drain: Drain,
+    books: LocalBooks,
+    public: TcpListener,
+    admin: TcpListener,
+) -> Result<()> {
+    settings.validate()?;
+    if public.local_addr()? != settings.terminal || admin.local_addr()? != settings.admin {
+        return Err("listener differs from node settings".into());
+    }
     let slots = Arc::new(Semaphore::new(settings.max_sessions));
     let (links, current) = watch::channel(None);
     let app = probes(
