@@ -68,3 +68,5 @@ jobs:
           (cd "$staging" && sh scripts/core.sh prepare && cargo build --locked)
           cargo build --frozen -p dn7-relay --bin dn7-relay
           python3 -B tools/lab/integrated.py --check --files --server "$staging/target/debug/dn7-server"
+          python3 -B tools/lab/integrated.py --check --files --paced --server "$staging/target/debug/dn7-server"
+          python3 -B tools/lab/integrated.py --check --files --limit-check --server "$staging/target/debug/dn7-server"

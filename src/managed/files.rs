@@ -15,6 +15,7 @@ use dn7_protocol::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Roots {
+    #[serde(deserialize_with = "crate::config::objects")]
     bindings: Vec<Scope>,
 }
 #[derive(Deserialize)]
@@ -124,7 +125,7 @@ impl Bound<'_> {
 impl FileNode {
     pub(crate) fn load(dir: &Path) -> Result<(Settings, Self)> {
         let (settings, node) = LocalNode::load_role(dir, true)?;
-        let roots: Roots = serde_json::from_slice(&fs::read(dir.join("files.json"))?)?;
+        let roots: Roots = crate::config::object(&fs::read(dir.join("files.json"))?)?;
         if roots.bindings.len() != node.entries.len() {
             return Err("missing file scope".into());
         }

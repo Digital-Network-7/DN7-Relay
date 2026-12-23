@@ -1,7 +1,7 @@
 //! One owner serializes Core transitions. No spawned task can keep writing
 //! to the user or SSH after its owner is dropped.
 use super::*;
-use crate::usage::{Direction, Reservation};
+use crate::usage::{Direction, Reservation, pacing::Traffic as Lane};
 use bytes::Bytes;
 use dn7_protocol::v1::{MAX_BINARY_BYTES, control::Renew};
 use futures_util::stream::FuturesUnordered;
@@ -229,6 +229,12 @@ impl Owner {
         tokio::pin!(end);
         // Each set has at most one entry. A renewal and both independent
         // writes may be outstanding while control messages keep flowing.
+        let mut input_budget = FuturesUnordered::new();
+        let mut output_budget = FuturesUnordered::new();
+        let mut remainder = Bytes::new();
+        let books = self.books.clone();
+        let budget_end = books.expired();
+        tokio::pin!(budget_end);
         let mut to_ssh = FuturesUnordered::new();
         let mut to_web = FuturesUnordered::new();
         let mut renewals = FuturesUnordered::new();
@@ -241,50 +247,44 @@ impl Owner {
             let renew_at = g.renew_at;
             self.check()?;
 
-            if to_ssh.is_empty()
-                && let Some(item) = queue.next()
-            {
-                let reservation = match &item {
-                    Input::Data(bytes) => Some(
-                        self.usage
-                            .as_mut()
-                            .ok_or(RelayUnavailable)?
-                            .reserve(Direction::Upload, bytes.len(), false)
-                            .map_err(|_| RelayUnavailable)?,
-                    ),
-                    Input::Resize(_) => None,
-                };
-                input_stall = Some(Instant::now() + STALL);
-                to_ssh.push(write_input(
-                    writer.take().ok_or(ProtocolInvalidState)?,
-                    item,
-                    reservation,
-                ));
+            // Validate complete input frames before queueing. A partial
+            // write stays ahead of any subsequent resize or data.
+            let task = self.usage.as_ref().ok_or(RelayUnavailable)?;
+            if to_ssh.is_empty() && input_budget.is_empty() {
+                if remainder.is_empty()
+                    && let Some(item) = queue.next()
+                {
+                    match item {
+                        Input::Data(data) => remainder = data,
+                        Input::Resize(_) => {
+                            input_stall = Some(Instant::now() + STALL);
+                            to_ssh.push(write_input(
+                                writer.take().ok_or(ProtocolInvalidState)?,
+                                item,
+                                None,
+                            ));
+                        }
+                    }
+                }
+                if !remainder.is_empty() {
+                    input_budget.push(task.schedule(
+                        Direction::Upload,
+                        Lane::Terminal,
+                        remainder.len(),
+                    ));
+                }
             }
             let credit = self.machine.output_available();
             let writable = credit.min(MAX_BINARY_BYTES).min(early.len());
-            if to_web.is_empty() && writable != 0 {
-                let reservation = self
-                    .usage
-                    .as_mut()
-                    .ok_or(RelayUnavailable)?
-                    .reserve(Direction::Download, writable, false)
-                    .map_err(|_| RelayUnavailable)?;
-                self.machine
-                    .send_output(writable)
-                    .map_err(|_| ProtocolInvalidState)?;
-                output_stall.get_or_insert_with(|| Instant::now() + STALL);
-                to_web.push(write_output(
-                    out.take().ok_or(ProtocolInvalidState)?,
-                    early.split_to(writable),
-                    reservation,
-                ));
+            if to_web.is_empty() && output_budget.is_empty() && writable != 0 {
+                output_budget.push(task.schedule(Direction::Download, Lane::Terminal, writable));
             }
             let stall = output_stall.into_iter().chain(input_stall).min();
             let may_read = early.is_empty() && to_web.is_empty() && credit > 0;
             tokio::select! {
                 biased;
                 _ = &mut end => return Err(RelayUnavailable),
+                _ = &mut budget_end => return Err(RelayUnavailable),
                 _ = self.channel.closed() => return Err(RelayUnavailable),
                 event = self.events.recv() => {
                     if self.revoke(event.map_err(|_| RelayUnavailable)?) {
@@ -321,6 +321,25 @@ impl Owner {
                         self.machine.input_written(len).map_err(|_| ProtocolInvalidState)?;
                     }
                 }
+                Some(permit)=input_budget.next(),if !input_budget.is_empty()=>{
+                    self.check()?;
+                    let permit=permit.map_err(|_|RelayUnavailable)?;
+                    let n=permit.bytes();
+                    if n==0||n>remainder.len(){return Err(ProtocolInvalidState)}
+                    input_stall=Some(Instant::now()+STALL);
+                    to_ssh.push(write_input(writer.take().ok_or(ProtocolInvalidState)?,Input::Data(remainder.split_to(n)),Some(permit)));
+                }
+                Some(permit)=output_budget.next(),if !output_budget.is_empty()=>{
+                    self.check()?;
+                    let permit=permit.map_err(|_|RelayUnavailable)?;
+                    let n=permit.bytes();
+                    if n==0||n>writable{return Err(ProtocolInvalidState)}
+                    // The output window and blocked-write timer only begin
+                    // once the scheduler has granted this exact slice.
+                    self.machine.send_output(n).map_err(|_|ProtocolInvalidState)?;
+                    output_stall.get_or_insert_with(||Instant::now()+STALL);
+                    to_web.push(write_output(out.take().ok_or(ProtocolInvalidState)?,early.split_to(n),permit));
+                }
                 event = async {
                     // Fair selection between two high-volume data sources.
                     tokio::select! {
@@ -350,6 +369,8 @@ impl Owner {
                         Output::Finishing => {
                             finish_by.get_or_insert_with(|| Instant::now() + EXIT_GRACE);
                             queue.finish();
+                            remainder=Bytes::new();
+                            input_budget.clear();
                             input_stall = None;
                             to_ssh.clear();
                             writer = None;

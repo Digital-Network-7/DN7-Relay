@@ -25,6 +25,7 @@ use std::{
 };
 use tokio::net::UnixStream;
 mod files;
+mod limits;
 pub(crate) use files::FileNode;
 
 #[derive(Deserialize)]
@@ -32,7 +33,10 @@ pub(crate) use files::FileNode;
 struct Provision {
     relay_id: RelayId,
     instance_id: String,
+    #[serde(deserialize_with = "crate::config::objects")]
     bindings: Vec<Binding>,
+    #[serde(default, deserialize_with = "crate::config::optional")]
+    budget_simulation: Option<limits::Simulation>,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +86,7 @@ pub struct LocalNode {
     socket: PathBuf,
     signer_id: (u64, u64),
     instance: uuid::Uuid,
+    books: crate::usage::LocalBooks,
 }
 
 fn protected_file(dir: &Path, name: &str, uid: u32) -> Result<()> {
@@ -160,7 +165,7 @@ impl LocalNode {
                 _ => return Err("mixed role directory".into()),
             }
         }
-        let provision: Provision = serde_json::from_slice(&fs::read(dir.join("admission.json"))?)?;
+        let provision: Provision = crate::config::object(&fs::read(dir.join("admission.json"))?)?;
         if provision.relay_id != settings.relay_id
             || !uuid::Uuid::parse_str(&provision.instance_id).is_ok_and(|id| {
                 id.get_version_num() == 4 && id.to_string() == provision.instance_id
@@ -208,6 +213,10 @@ impl LocalNode {
                 return Err("invalid node binding".into());
             }
         }
+        let books = match provision.budget_simulation {
+            Some(simulation) => simulation.books(instance, &entries)?,
+            None => crate::usage::LocalBooks::new(instance)?,
+        };
         let socket = dir.join("signer.sock");
         let signer = socket.symlink_metadata()?;
         if !signer.file_type().is_socket() || signer.uid() != uid || signer.mode() & 0o077 != 0 {
@@ -217,12 +226,18 @@ impl LocalNode {
             settings,
             Self {
                 entries: Arc::new(entries),
+                books,
                 instance,
                 owner: uid,
                 socket,
                 signer_id: (signer.dev(), signer.ino()),
             },
         ))
+    }
+
+    /// All callers receive a handle to the same per-boot ledger and buckets.
+    pub fn books(&self) -> crate::usage::LocalBooks {
+        self.books.clone()
     }
 
     pub fn instance(&self) -> uuid::Uuid {

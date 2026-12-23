@@ -11,7 +11,7 @@ use crate::{
     managed::FileNode,
     runtime::{self, Context, Service, Transport},
     tls::Identity,
-    usage::{Direction, LocalBooks, Task},
+    usage::{Direction, Task, pacing::Traffic},
 };
 use dn7_protocol::transfer::v1::{self as wire, Operation, Phase};
 use std::{path::Path, time::Duration};
@@ -24,7 +24,7 @@ pub async fn run(directory: &Path) -> crate::Result<()> {
     let (settings, policy) = FileNode::load(directory)?;
     let identity = Identity::load(directory)?;
     policy.node.claim()?;
-    let books = LocalBooks::new(policy.node.instance())?;
+    let books = policy.node.books();
     runtime::run_service(settings, identity, policy, books).await
 }
 
@@ -68,12 +68,14 @@ async fn exchange(
     else {
         return Ok(());
     };
-    let result = control
-        .guard(
+    let result = tokio::select! {
+        biased;
+        _=ctx.policy.books.expired()=>Err(Fault::Unavailable),
+        result=control.guard(
             &ctx.drain,
             transfer(policy, ctx, web, &mut progress, length, deadline),
-        )
-        .await;
+        )=>result,
+    };
     if result.is_err() && ctx.link.alive() {
         progress.stop().await;
     }
@@ -97,6 +99,9 @@ async fn transfer(
         &log.grant.budget_ref,
         *log.grant.transfer_id.value().as_uuid(),
     )?;
+    if operation == Operation::Upload && log.grant.max_bytes.get() != 0 {
+        task.check_payload()?;
+    }
     log.record(Phase::Streaming).await?;
     // Re-enter the owner's select loop after each authority transition.
     yield_now().await;
@@ -150,12 +155,10 @@ async fn download(
             let n = block.len();
             if log.confirmed + n as u64 == size {
                 file.finish().await?;
-                send_block(web, task, &block).await?;
-                log.confirmed += n as u64;
+                send_block(web, task, log, &block).await?;
                 break;
             }
-            send_block(web, task, &block).await?;
-            log.confirmed += n as u64;
+            send_block(web, task, log, &block).await?;
             log.checkpoint().await?;
         }
     }
@@ -163,12 +166,27 @@ async fn download(
     Ok(())
 }
 
-async fn send_block(web: &mut Exchange<Transport>, task: &mut Task, data: &[u8]) -> Outcome<()> {
-    let mut charge = task.reserve(Direction::Download, data.len(), false)?;
-    yield_now().await;
-    charge.start()?;
-    web.send(data).await?;
-    charge.confirm_all()?;
+async fn send_block(
+    web: &mut Exchange<Transport>,
+    task: &Task,
+    log: &mut Progress,
+    mut data: &[u8],
+) -> Outcome<()> {
+    while !data.is_empty() {
+        yield_now().await;
+        let mut charge = task
+            .schedule(Direction::Download, Traffic::File, data.len())
+            .await?;
+        let (part, remaining) = data.split_at(charge.bytes());
+        charge.start()?;
+        web.send(part).await?;
+        charge.confirm_all()?;
+        log.confirmed += part.len() as u64;
+        data = remaining;
+        if !data.is_empty() {
+            log.checkpoint().await?;
+        }
+    }
     Ok(())
 }
 
@@ -182,13 +200,25 @@ async fn stage(
     while log.confirmed < total {
         let n = (total - log.confirmed).min(file.block_limit() as u64) as usize;
         let data = web.block(n).await?;
-        let mut charge = task.reserve(Direction::Upload, n, false)?;
-        yield_now().await;
-        charge.start()?;
-        file.write(data).await?;
-        charge.confirm_all()?;
-        log.confirmed += n as u64;
-        log.checkpoint().await?;
+        let mut offset = 0;
+        while offset < n {
+            yield_now().await;
+            let mut charge = task
+                .schedule(Direction::Upload, Traffic::File, n - offset)
+                .await
+                .map_err(|e| match e {
+                    crate::usage::Error::Capacity => Fault::AtCapacity,
+                    other => other.into(),
+                })?;
+            let len = charge.bytes();
+            let part = data[offset..offset + len].to_vec();
+            charge.start()?;
+            file.write(part).await?;
+            charge.confirm_all()?;
+            log.confirmed += len as u64;
+            offset += len;
+            log.checkpoint().await?;
+        }
     }
     yield_now().await;
     file.stage().await?;
@@ -204,7 +234,10 @@ async fn upload(
     // A lost OPEN can leave a private staging entry, even before the first write.
     let mut file = files.upload_tracked(&mut log.cleanup).await?;
     if let Err(fault) = stage(&mut file, web, log, task).await {
-        if fault == Fault::Failed {
+        // Refusal to forward another payload byte does not itself revoke
+        // ownership. Yield to both guards before unlinking the staged file
+        // on this connection. Never reconnect or cross a lost checkpoint.
+        if matches!(fault, Fault::Failed | Fault::AtCapacity) {
             log.cleanup_if_authorized(file.cleanup()).await;
         }
         return Err(fault);

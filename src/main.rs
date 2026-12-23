@@ -20,7 +20,7 @@ async fn command() -> Result<()> {
         let (settings, target) = LocalNode::load(&dir)?;
         let identity = Identity::load(&dir)?;
         target.claim()?;
-        let books = dn7_relay::usage::LocalBooks::new(target.instance())?;
+        let books = target.books();
         return runtime::run(settings, identity, Ssh(target), books).await;
     }
     let settings = Settings::read(&dir)?;

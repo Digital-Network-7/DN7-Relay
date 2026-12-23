@@ -251,3 +251,84 @@ fn file_credentials_must_not_start_a_terminal_role() {
         n.refused();
     }
 }
+
+fn simulation(n: &Node) -> Value {
+    json!({"period":202612,"lifetime_ms":30000,"node_bps":30_000_000,"node_burst_bytes":937500,"forwarding_bytes":90000,
+      "shares":[{"budget_ref":n.provision["bindings"][0]["budget_ref"],"allocation_id":Uuid::new_v4().to_string(),
+      "priority":1,"bps":1_000_000,"burst_bytes":31250,"high_bytes":4096,"overage":{"bps":128_000,"burst_bytes":4000}}]})
+}
+#[tokio::test(start_paused = true)]
+async fn all_clones_of_a_preprovisioned_node_observe_one_meter() {
+    use dn7_relay::usage::{Direction, pacing::Traffic};
+    let mut n = Node::new();
+    n.provision["budget_simulation"] = simulation(&n);
+    n.write("admission.json", &n.provision.to_string());
+    let node = n.load();
+    let reference = n.provision["bindings"][0]["budget_ref"].as_str().unwrap();
+    let t = node.books().begin(reference, Uuid::new_v4()).unwrap();
+    let mut reservation = t
+        .schedule(Direction::Upload, Traffic::File, 65536)
+        .await
+        .unwrap();
+    assert_eq!(reservation.bytes(), 4096);
+    reservation.start().unwrap();
+    reservation.confirm_all().unwrap();
+    let other = node.clone().books();
+    assert_eq!(other.remaining().unwrap(), Some(90000 - 4096));
+    let second = other.begin(reference, Uuid::new_v4()).unwrap();
+    let slice = second
+        .schedule(Direction::Download, Traffic::Terminal, 32768)
+        .await
+        .unwrap();
+    assert!(!slice.high_speed());
+    assert_eq!(slice.bytes(), 4000);
+    assert!(other.begin("unknown", Uuid::new_v4()).is_err());
+    assert_eq!(node.books().totals().unwrap().high_speed.confirmed, 4096);
+}
+#[test]
+fn bad_limit_configuration_never_falls_back_to_observation() {
+    let n = Node::new();
+    let mut root = n.provision.clone();
+    for (key, value) in [
+        ("lifetime_ms", json!(0)),
+        ("period", json!(0)),
+        ("forwarding_bytes", json!(0)),
+        ("node_burst_bytes", json!(937501)),
+        ("shares", json!([])),
+        ("extra", json!(true)),
+    ] {
+        let mut profile = simulation(&n);
+        profile[key] = value;
+        root["budget_simulation"] = profile;
+        n.write("admission.json", &root.to_string());
+        n.refused();
+    }
+    for (key, value) in [
+        ("priority", json!(4)),
+        ("budget_ref", json!("other")),
+        ("allocation_id", json!(Uuid::nil().to_string())),
+        ("overage", json!(null)),
+        ("overage", json!([128000, 4000])),
+        ("burst_bytes", json!(31251)),
+    ] {
+        let mut profile = simulation(&n);
+        profile["shares"][0][key] = value;
+        root["budget_simulation"] = profile;
+        n.write("admission.json", &root.to_string());
+        n.refused();
+    }
+    for value in [json!(null), json!([]), json!(""), json!({})] {
+        root["budget_simulation"] = value;
+        n.write("admission.json", &root.to_string());
+        n.refused();
+    }
+    n.write(
+        "admission.json",
+        &format!(
+            r#"{{"budget_simulation":{},{}"#,
+            simulation(&n),
+            &root.to_string()[1..]
+        ),
+    );
+    n.refused();
+}

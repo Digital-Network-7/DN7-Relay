@@ -106,3 +106,16 @@ For manual testing, omit `--check`. The additional file ports are 17445, 18445 a
 The forced command accepts the fixed terminal test program and a restricted set of OpenSSH SFTP requests. The initial directory is private and temporary. The OpenSSH `-d` option sets the starting path and provides no filesystem sandbox. Keep the ephemeral credentials private. Deployments must enforce confinement at the target and prevent untrusted changes to the namespace.
 
 An interrupted upload may leave a hidden staging entry named `.dn7-upload-<task UUID>-<nonce>`. The task prefix helps identify an orphan. A matching name alone never authorizes deletion. No reconnection or background cleanup occurs after revocation. Only this disposable fixture removes its private tree on shutdown.
+
+## Reproduce pacing with a real PTY and files
+
+```sh
+python3 -B tools/lab/integrated.py --check --files --paced --server ../DN7-Server/target/debug/dn7-server
+python3 -B tools/lab/integrated.py --check --files --limit-check --server ../DN7-Server/target/debug/dn7-server
+```
+
+`--limit-check` tests exhaustion before and during upload when no excess traffic is authorized. Only the original connection with active authority may remove its own staging file. Revocation, expiry or ambiguous checkpoints never trigger a cleanup reconnect.
+
+[This fixture](pacing_lab.py) assigns two disjoint rate and burst shares from one synthetic 30 Mbps allowance. The terminal uses 1 Mbps and 4 high-speed bytes. Files use 29 Mbps and 4,096 high-speed bytes. The deliberately small reduced rates and bursts exercise splitting inside a single terminal command and a file block. The run checks both high-speed totals, node permits, actual successful writes in both directions and an elapsed time bound. Add `--long-run` to cross the initial lease. All rates, durations and allowances here are test inputs.
+
+Each role receives an optional `budget_simulation` object inside its private `admission.json`. It carries a monotonic boot lifetime, period, node rate, byte burst, forwarding permits and one share for each approved budget reference. The role refuses duplicate or unbound shares, invalid rates, malformed objects and explicit nulls before claiming its identity. Without the field, the isolated workspace uses observation mode. Keep this local test setup separate from live authorization and provider billing.

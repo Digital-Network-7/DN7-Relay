@@ -319,3 +319,132 @@ async fn real_stall_deadline_covers_both_directions_and_keeps_control_live() {
     }
     tokio::join!(stalled(true), stalled(false));
 }
+
+fn metered(instance: Uuid, rate: u64, ceiling: u64) -> dn7_relay::usage::LocalBooks {
+    use dn7_relay::usage::{
+        LocalBooks,
+        pacing::{Node, Rate, Share},
+    };
+    let rate = Rate::quarter_second(rate).unwrap();
+    let node = Node {
+        rate,
+        expires: tokio::time::Instant::now() + Duration::from_secs(90),
+        forwarding_bytes: ceiling,
+    };
+    let share = Share {
+        allocation: Uuid::new_v4(),
+        rate,
+        period: 202612,
+        priority: 2,
+        high_bytes: ceiling,
+        overage: None,
+    };
+    LocalBooks::provisioned(instance, node, [("lab-budget".to_owned(), share)]).unwrap()
+}
+
+#[tokio::test]
+async fn paced_input_keeps_renewing_while_waiting_longer_than_the_writer_stall_limit() {
+    use dn7_relay::usage::{Direction, pacing::Traffic};
+    use futures_util::stream::FuturesUnordered;
+    let rig = Rig::with_books(
+        Fault::None,
+        Duration::from_secs(12),
+        Slow::default(),
+        |id| metered(id, 32, 1000),
+    )
+    .await;
+    let ticket = rig.ticket("paced");
+    let (mut socket, _) = rig.open(&ticket).await;
+    assert!(matches!(event(&mut socket).await, Reply::Ready(_)));
+
+    // The real bucket permits one byte every 250 ms. Queue 129 other task
+    // directions to delay this PTY over 30 seconds without delaying its
+    // lease renewals, cancellation reader or consuming its input credit.
+    let mut holders = Vec::new();
+    let mut work = FuturesUnordered::new();
+    let start = Instant::now();
+    for _ in 0..129 {
+        let task = rig.books.begin("lab-budget", Uuid::new_v4()).unwrap();
+        work.push(task.schedule(Direction::Download, Traffic::File, 1));
+        holders.push(task);
+    }
+    let clear = async {
+        while let Some(r) = work.next().await {
+            let mut r = r.unwrap();
+            r.start().unwrap();
+            r.confirm_all().unwrap();
+        }
+    };
+    tokio::pin!(clear);
+    assert!(futures_util::poll!(&mut clear).is_pending());
+    socket
+        .send(Message::binary(vec![1; MAX_BINARY_BYTES]))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(42), clear).await.unwrap();
+    timeout(Duration::from_secs(2), rig.target.state.blocked.notified())
+        .await
+        .unwrap();
+    assert!(start.elapsed() >= Duration::from_secs(30));
+    rig.revoke(&ticket).await;
+    closed(&mut socket, Reason::Revoked).await;
+    let totals = rig.books.totals().unwrap();
+    assert_eq!(totals.download.confirmed, 129);
+    assert_eq!(totals.upload.unknown, 1);
+    assert_eq!(totals.upload.confirmed + totals.upload.pending, 0);
+    assert_eq!(rig.target.state.writes.load(SeqCst), 1);
+    drop(holders);
+}
+
+#[tokio::test]
+async fn paced_output_cannot_exceed_the_remaining_node_permits() {
+    let rig = Rig::with_books(
+        Fault::None,
+        Duration::from_secs(12),
+        Slow {
+            stream: true,
+            ..Default::default()
+        },
+        |instance| metered(instance, 1_000_000, 4096),
+    )
+    .await;
+    let (mut socket, _) = rig.open(&rig.ticket("budget-stop")).await;
+    assert!(matches!(event(&mut socket).await, Reply::Ready(_)));
+    frame(&mut socket, 0, 4096).await;
+    assert!(matches!(event(&mut socket).await, Reply::Error(_)));
+    assert_eq!(rig.books.remaining(), Ok(Some(0)));
+    assert_eq!(rig.books.totals().unwrap().download.confirmed, 4096);
+    assert!(!rig.books.admits());
+    assert_eq!(rig.target.state.released.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_hard_meter_stop_preempts_a_blocked_write_without_charging_unproven_bytes() {
+    let rig = Rig::with_books(
+        Fault::None,
+        Duration::from_secs(60),
+        Slow::default(),
+        |id| metered(id, 1_000_000, 10_000),
+    )
+    .await;
+    let (mut socket, _) = rig.open(&rig.ticket("meter-loss")).await;
+    assert!(matches!(event(&mut socket).await, Reply::Ready(_)));
+    socket.send(Message::binary(vec![2; 6000])).await.unwrap();
+    timeout(Duration::from_secs(2), rig.target.state.blocked.notified())
+        .await
+        .unwrap();
+    rig.books.hard_stop().unwrap();
+    timeout(
+        Duration::from_secs(1),
+        rig.target.state.interrupted.notified(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(event(&mut socket).await, Reply::Error(_)));
+    assert!(!rig.books.admits());
+    let counts = rig.books.totals().unwrap();
+    assert_eq!(counts.upload.unknown, 6000);
+    assert_eq!(counts.high_speed.unknown, 6000);
+    assert_eq!(counts.upload.confirmed + counts.upload.pending, 0);
+    assert_eq!(rig.target.state.released.load(SeqCst), 1);
+}

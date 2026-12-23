@@ -182,6 +182,17 @@ impl Task {
             }
         }
     }
+    /// Fast refusal before opening a non-empty transfer. This is only a
+    /// snapshot. Every actual write still needs a scheduled reservation.
+    pub fn check_payload(&self) -> Result<()> {
+        if self.stopped {
+            return Err(Error::State);
+        }
+        if let Some(access) = &self.writer.access {
+            access.check_payload()?;
+        }
+        Ok(())
+    }
     pub fn reserve(
         &mut self,
         direction: Direction,

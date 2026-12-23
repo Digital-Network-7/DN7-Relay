@@ -4,6 +4,37 @@ use dn7_protocol::types::RelayId;
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::Path};
 
+// Serde's struct visitor can also accept positional sequences. Require
+// objects at every configuration boundary, preserving duplicate keys for
+// the original typed deserializer to reject.
+pub(crate) fn object<'a, T: Deserialize<'a>>(raw: &'a [u8]) -> Result<T> {
+    if !raw.trim_ascii_start().starts_with(b"{") {
+        return Err("expected a configuration object".into());
+    }
+    Ok(serde_json::from_slice(raw)?)
+}
+#[cfg(unix)]
+pub(crate) fn objects<'de, D, T>(d: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let rows = Vec::<&'de serde_json::value::RawValue>::deserialize(d)?;
+    rows.into_iter()
+        .map(|row| object(row.get().as_bytes()).map_err(serde::de::Error::custom))
+        .collect()
+}
+#[cfg(unix)]
+pub(crate) fn optional<'de, D, T>(d: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let value = <&'de serde_json::value::RawValue>::deserialize(d)?;
+    object(value.get().as_bytes())
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -21,7 +52,7 @@ impl Settings {
         if raw.len() > 16 * 1024 {
             return Err("oversized node settings".into());
         }
-        let cfg: Self = serde_json::from_slice(&raw).map_err(|_| "invalid node settings")?;
+        let cfg: Self = object(&raw).map_err(|_| "invalid node settings")?;
         cfg.validate()?;
         Ok(cfg)
     }

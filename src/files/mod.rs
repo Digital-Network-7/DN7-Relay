@@ -14,6 +14,7 @@ enum Fault {
     Invalid,
     Denied,
     Failed,
+    AtCapacity,
     Unavailable,
 }
 type Outcome<T> = std::result::Result<T, Fault>;

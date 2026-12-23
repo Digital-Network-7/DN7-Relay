@@ -261,7 +261,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Exchange<S> {
                 Fault::Invalid => ("400 Bad Request", "invalid_request"),
                 Fault::Denied => ("403 Forbidden", "transfer_denied"),
                 Fault::Failed => ("409 Conflict", "transfer_failed"),
-                Fault::Unavailable => ("503 Service Unavailable", "transfer_unavailable"),
+                Fault::AtCapacity | Fault::Unavailable => {
+                    ("503 Service Unavailable", "transfer_unavailable")
+                }
             };
             let body = format!(r#"{{"error":{{"code":"{code}"}}}}"#);
             if self

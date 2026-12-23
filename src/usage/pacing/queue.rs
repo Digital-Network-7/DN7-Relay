@@ -86,6 +86,15 @@ impl Engine {
             bid.signal.notify_one()
         }
     }
+    pub(super) fn check_payload(&self, allocation: Uuid) -> Result<()> {
+        let account = self.accounts.get(&allocation).ok_or(Error::State)?;
+        if self.remaining == 0
+            || (account.low.is_none() && account.ledger.available_high_speed()? == 0)
+        {
+            return Err(Error::Capacity);
+        }
+        Ok(())
+    }
     pub(super) fn cancel(&mut self, writer: &Writer) {
         let before = self.queue.len();
         self.queue.retain(|bid| {

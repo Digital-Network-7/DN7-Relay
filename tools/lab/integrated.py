@@ -210,8 +210,14 @@ def main():
     parser.add_argument("--server", required=True, type=Path)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--files", action="store_true", help="include an isolated Transfer V1 role")
+    parser.add_argument("--paced", action="store_true", help="exercise disjoint local rate and burst shares")
     parser.add_argument("--long-run", action="store_true", help="verify real ticket expiry and renewal")
+    parser.add_argument("--limit-check", action="store_true", help="test refusal without excess credit")
     args = parser.parse_args()
+    if args.limit_check and (not args.check or not args.files or args.paced or args.long_run):
+        parser.error("--limit-check requires --check --files without --paced or --long-run")
+    if args.paced and not (args.check and args.files):
+        parser.error("--paced requires --check --files")
     if args.long_run and not (args.check and args.files):
         parser.error("--long-run requires --check --files")
     if os.geteuid() == 0:
@@ -232,6 +238,12 @@ def main():
                            password=secrets.token_urlsafe(24))
         node, client, ids, api, files = configure_workspace(
             stack, args.server.resolve(), work, root, port, credentials, bindir if args.files else None)
+        if args.paced:
+            from pacing_lab import configure_pacing, verify_pacing
+            configure_pacing(node, files)
+        elif args.limit_check:
+            from pacing_lab import configure_limit, verify_limit
+            configure_limit(node, files)
         log = stack.enter_context(tempfile.TemporaryFile(dir=work))
         children = [
             api.process, start_signer(stack, node, root),
@@ -256,8 +268,13 @@ def main():
                             and (files is None or files.ready(api, ids))):
                         break
                 time.sleep(0.05)
-            if args.check:
+            if args.limit_check:
+                verify_limit(api, ids, files)
+            elif args.check:
+                started = time.monotonic()
                 exercise(api, ids, bindir, client, admin, files, args.long_run)
+                if args.paced:
+                    verify_pacing(admin, files, started)
             else:
                 api.call("POST", "auth/logout", 204)
                 print(f"DN7_TEST_DIR={client}", flush=True)

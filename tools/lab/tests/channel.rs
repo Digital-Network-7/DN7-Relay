@@ -73,6 +73,17 @@ impl Rig {
 
 impl<T: dn7_relay::session::Target> Rig<T> {
     async fn with_target(fault: Fault, ttl: Duration, target: T) -> Self {
+        Self::with_books(fault, ttl, target, |instance| {
+            dn7_relay::usage::LocalBooks::new(instance).unwrap()
+        })
+        .await
+    }
+    async fn with_books(
+        fault: Fault,
+        ttl: Duration,
+        target: T,
+        init: impl FnOnce(Uuid) -> dn7_relay::usage::LocalBooks,
+    ) -> Self {
         let dir = std::env::temp_dir().join(format!("dn7-rig-{}", Uuid::new_v4()));
         let sockets: [TcpListener; 4] =
             std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
@@ -86,7 +97,7 @@ impl<T: dn7_relay::session::Target> Rig<T> {
         let instance =
             Uuid::parse_str(&std::fs::read_to_string(dir.join("instance.id")).unwrap()).unwrap();
         let mut rig = Self {
-            books: dn7_relay::usage::LocalBooks::new(instance).unwrap(),
+            books: init(instance),
             dir,
             cfg,
             issuer: lab.issuer.clone(),

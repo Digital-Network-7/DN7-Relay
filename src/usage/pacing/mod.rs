@@ -125,6 +125,14 @@ impl Access {
     pub(super) fn gate(&self) -> Gate {
         self.pacer.gate.clone()
     }
+    pub(super) fn check_payload(&self) -> Result<()> {
+        self.pacer.gate.check()?;
+        self.pacer
+            .inner
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .check_payload(self.allocation)
+    }
     pub(super) fn cancel(&self, writer: &Writer) {
         if let Ok(mut engine) = self.pacer.inner.lock() {
             engine.cancel(writer)
@@ -200,6 +208,9 @@ impl LocalBooks {
     /// to the node pool. Only completed writes count toward account usage.
     pub fn remaining(&self) -> Result<Option<u64>> {
         self.pacer.as_ref().map(Pacer::remaining).transpose()
+    }
+    pub(crate) fn permits_active(&self) -> bool {
+        self.pacer.as_ref().is_none_or(|p| p.gate.check().is_ok())
     }
     pub fn admits(&self) -> bool {
         self.pacer.as_ref().is_none_or(|pacer| {

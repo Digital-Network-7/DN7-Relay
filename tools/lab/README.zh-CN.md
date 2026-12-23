@@ -106,3 +106,16 @@ python3 -B tools/lab/integrated.py --check --files --server ../DN7-Server/target
 强制命令只允许运行固定终端程序和指定的一组 OpenSSH SFTP 请求。起始目录为私有临时目录。OpenSSH 的 `-d` 只设定起点，不提供文件系统隔离。应妥善保护临时凭据。实际部署需要目标端强制隔离账户和目录，防止未经授权的并发修改。
 
 断传可能留下 `.dn7-upload-<任务 UUID>-<随机值>` 格式的隐藏暂存项。任务前缀用于辅助核对残留文件，单凭文件名不能授权删除。撤销后不会重新登录或在后台清理。仅联调程序退出时回收自行创建的临时目录。
+
+## 在真实 PTY 和文件任务中验证限速
+
+```sh
+python3 -B tools/lab/integrated.py --check --files --paced --server ../DN7-Server/target/debug/dn7-server
+python3 -B tools/lab/integrated.py --check --files --limit-check --server ../DN7-Server/target/debug/dn7-server
+```
+
+`--limit-check` 在不允许超额的情况下分别验证上传中和上传前额度耗尽。仅在原连接仍持有有效权限时移除该次上传的私有临时文件。撤权、过期或进度确认不明时不得通过重新连接清理。
+
+[测试程序](pacing_lab.py)把一份合计 30 Mbps 的模拟许可拆为两份独立的速率和突发份额。终端分配 1 Mbps 和 4 字节高速量，文件分配 29 Mbps 和 4,096 字节高速量。测试中特意降低超额速率和突发值，使单条终端输入和单个文件块都需要分段写入。用量核对包括两份高速计数、节点剩余许可、双向实际写入量与总耗时下界。加上 `--long-run` 可跨过首个租期。这里的速率、时长与额度仅用于测试。
+
+在每个角色私有的 `admission.json` 中可以添加 `budget_simulation` 对象，包含单调时钟计时的本次有效时长、账期、节点速率、突发字节数、转发许可和各已授权预算引用对应的份额。重复、无对应绑定、非法速率、非对象配置与显式空值都在领取启动身份前被拒。省略此字段时，隔离工作台只观测用量。真实在线授权与供应商账单仍需独立验证。

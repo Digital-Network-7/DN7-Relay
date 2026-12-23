@@ -165,7 +165,8 @@ impl Owner {
                 Err(_) => return Err(RelayUnavailable),
             }
         }
-        if self.drain.expired()
+        if !self.books.permits_active()
+            || self.drain.expired()
             || (self.drain.is_draining()
                 && self.machine.state() != dn7_protocol::v1::session::RelayState::Forwarding)
         {
@@ -195,6 +196,7 @@ impl Owner {
             tokio::select! {
                 biased;
                 _ = self.drain.started() => return Err(RelayUnavailable),
+                _ = self.books.expired() => return Err(RelayUnavailable),
                 _ = self.channel.closed() => return Err(RelayUnavailable),
                 item = self.events.recv() => {
                     if self.revoke(item.map_err(|_| RelayUnavailable)?) {
@@ -254,12 +256,12 @@ impl Owner {
             .confirm_connecting(&ack, &mut g.lease, start.elapsed())
             .map_err(|_| AuthInvalidGrant)?;
         let data = g.data.clone();
-        let connection = self.wait(reader, target.connect(&data)).await?;
         self.usage = Some(
             self.books
                 .begin(&data.budget_ref, *self.id.as_uuid())
                 .map_err(|_| RelayUnavailable)?,
         );
+        let connection = self.wait(reader, target.connect(&data)).await?;
         let g = self.grant.as_mut().ok_or(AuthInvalidGrant)?;
         self.machine
             .begin_pty(&mut g.lease, start.elapsed())

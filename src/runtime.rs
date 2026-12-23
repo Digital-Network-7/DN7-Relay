@@ -33,12 +33,17 @@ fn probes<R: Role>(
     let rx = link.clone();
     let capacity = slots.clone();
     let admission = drain.clone();
+    let policy = books.clone();
     Router::new()
         .route("/livez", get(|| async { StatusCode::OK }))
         .route(
             "/readyz",
             get(move || async move {
-                if !admission.is_draining() && ready(&rx) && capacity.available_permits() > 0 {
+                if !admission.is_draining()
+                    && ready(&rx)
+                    && capacity.available_permits() > 0
+                    && policy.as_ref().is_none_or(LocalBooks::admits)
+                {
                     StatusCode::OK
                 } else {
                     StatusCode::SERVICE_UNAVAILABLE
@@ -61,6 +66,21 @@ fn probes<R: Role>(
                     let Ok(totals) = books.totals() else {
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
                     };
+                    match books.remaining() {
+                        Ok(Some(n)) => {
+                            let _ = writeln!(metrics, "dn7_forwarding_permits_bytes {n}");
+                            let high = totals.high_speed;
+                            for (state, n) in [
+                                ("confirmed_total", high.confirmed),
+                                ("pending", high.pending),
+                                ("unknown", high.unknown),
+                            ] {
+                                let _ = writeln!(metrics, "dn7_high_speed_bytes_{state} {n}");
+                            }
+                        }
+                        Ok(None) => (),
+                        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    }
                     for (direction, counts) in
                         [("upload", totals.upload), ("download", totals.download)]
                     {
@@ -301,6 +321,7 @@ async fn serve_bound<S: Service>(
                 }
                 next = public.accept() => {
                     let (tcp, _) = next?;
+                    if settings.policy.books().is_some_and(|books|!books.admits()){continue}
                     let Some(channel) = current.borrow().clone().filter(Link::alive) else {
                         continue;
                     };

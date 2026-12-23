@@ -45,15 +45,15 @@ fn check_label(leaf: &CertificateDer<'_>, expected: &str) -> Result<()> {
 const MAX_FILE: u64 = 256 * 1024;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config<'a> {
+struct Config {
     relay_id: RelayId,
     instance_id: InstanceId,
     standby: SocketAddr,
     control: SocketAddr,
     admin: SocketAddr,
     max_standby: usize,
-    #[serde(borrow)]
-    peers: Vec<&'a serde_json::value::RawValue>,
+    #[serde(deserialize_with = "crate::config::objects")]
+    peers: Vec<Pin>,
 }
 
 #[derive(Deserialize)]
@@ -165,19 +165,10 @@ impl Admission {
     }
 }
 
-// Serde also accepts structs from positional arrays unless we explicitly
-// require an object. Preserve the raw input so duplicate fields remain errors.
-fn object<'a, T: Deserialize<'a>>(raw: &'a [u8]) -> Result<T> {
-    if !raw.trim_ascii_start().starts_with(b"{") {
-        return Err("expected a standby configuration object".into());
-    }
-    Ok(serde_json::from_slice(raw)?)
-}
-
 pub(super) fn load(path: &Path) -> Result<(Listeners<()>, Identity, Admission)> {
     let mut dir = Directory::open(path)?;
     let raw = dir.bytes("routes.json")?;
-    let config: Config<'_> = object(&raw)?;
+    let config: Config = crate::config::object(&raw)?;
     let endpoints = [config.control, config.standby, config.admin];
     if !(1..=128).contains(&config.max_standby)
         || !(1..=256).contains(&config.peers.len())
@@ -227,8 +218,7 @@ pub(super) fn load(path: &Path) -> Result<(Listeners<()>, Identity, Admission)> 
     let peer_verifier =
         WebPkiClientVerifier::builder_with_provider(Arc::new(standby.clone()), provider).build()?;
     let mut pins = HashMap::new();
-    for source in config.peers {
-        let pin: Pin = object(source.get().as_bytes())?;
+    for pin in config.peers {
         if pin.certificate != format!("{}.der", pin.peer_id) {
             return Err("unapproved peer certificate path".into());
         }
