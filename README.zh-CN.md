@@ -41,6 +41,12 @@ cargo test --frozen -p dn7-relay-lab --test processes
 
 [多进程测试](tools/lab/tests/processes.rs) 自动选择本机回环端口、创建临时凭据，验证 137 列 × 43 行的会话进入 `ready` 状态，并在撤销授权后关闭。手动运行三个进程请参阅[联调说明](tools/lab/README.zh-CN.md)。
 
+## 节点排空
+
+已配置目标策略的中继收到 SIGTERM 或 Ctrl+C 后停止接单，就绪探针返回 503，排空指标变为 1，尚未完成的连接建立流程中止。已建立会话最多保留 5 分钟，期间仍受租约期限和撤销约束。第二次信号立即结束宽限期。清理阶段最多再用 5 秒完成关闭和状态上报，不再转发终端字节。
+
+[压力测试](tools/lab/tests/support/pressure.rs)覆盖输出窗口耗尽、输入阻塞、输入超限、非法累计回执和排空取消。
+
 ## 生产程序
 
 执行 `cargo build --frozen --release -p dn7-relay --bin dn7-relay` 单独编译生产程序。当前仅提供两种模式。缺少[节点配置](src/config.rs)或所需的 [TLS 身份材料](src/tls.rs)，或加载校验失败时，两种模式均拒绝启动。

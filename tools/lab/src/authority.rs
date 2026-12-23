@@ -244,6 +244,11 @@ impl Lab {
         })
     }
 
+    /// Test harnesses can drive the same authenticated routes in memory.
+    pub fn routes(&self) -> axum::Router {
+        self.router.clone()
+    }
+
     pub fn with_ssh(self, fixture: crate::openssh::Fixture) -> Result<Self> {
         self.issuer.lock().map_err(|_| "issuer lock")?.openssh = Some(fixture);
         Ok(self)

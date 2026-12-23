@@ -32,18 +32,22 @@ use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 type Socket = ws::Socket<TlsStream<TcpStream>>;
+#[path = "support/pressure.rs"]
+mod pressure;
 const CREATE: &[u8] =
     include_bytes!("../../../.deps/DN7-Core/contracts/v1/fixtures/valid/request/create.json");
 
-struct Rig {
+struct Rig<T = Simulated> {
     dir: PathBuf,
     cfg: Settings,
     issuer: Arc<Mutex<Issuer>>,
     tasks: JoinSet<dn7_relay::Result<()>>,
-    target: Simulated,
+    target: T,
+    drain: runtime::Drain,
+    api: axum::Router,
 }
 
-impl Drop for Rig {
+impl<T> Drop for Rig<T> {
     fn drop(&mut self) {
         self.tasks.abort_all();
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -52,6 +56,20 @@ impl Drop for Rig {
 
 impl Rig {
     async fn start(fault: Fault, ttl: Duration) -> Self {
+        Self::with_target(fault, ttl, Simulated::default()).await
+    }
+    fn counts(&self) -> (usize, usize, usize) {
+        let c = &self.target.0;
+        (
+            c.connections.load(Ordering::Relaxed),
+            c.ptys.load(Ordering::Relaxed),
+            c.released.load(Ordering::Relaxed),
+        )
+    }
+}
+
+impl<T: dn7_relay::session::Target> Rig<T> {
+    async fn with_target(fault: Fault, ttl: Duration, target: T) -> Self {
         let dir = std::env::temp_dir().join(format!("dn7-rig-{}", Uuid::new_v4()));
         let sockets: [TcpListener; 4] =
             std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
@@ -67,14 +85,17 @@ impl Rig {
             cfg,
             issuer: lab.issuer.clone(),
             tasks: JoinSet::new(),
-            target: Simulated::default(),
+            target,
+            drain: runtime::Drain::default(),
+            api: lab.routes(),
         };
         drop(sockets);
         rig.tasks.spawn(lab.run());
-        rig.tasks.spawn(runtime::run(
+        rig.tasks.spawn(runtime::run_with_drain(
             rig.cfg.clone(),
             tls::Identity::load(&rig.dir).unwrap(),
             rig.target.clone(),
+            rig.drain.clone(),
         ));
         rig.wait_epoch(0).await;
         rig
@@ -88,13 +109,16 @@ impl Rig {
         .await
         .unwrap();
     }
-    fn counts(&self) -> (usize, usize, usize) {
-        let c = &self.target.0;
-        (
-            c.connections.load(Ordering::Relaxed),
-            c.ptys.load(Ordering::Relaxed),
-            c.released.load(Ordering::Relaxed),
-        )
+    async fn revoke(&self, wire: &[u8]) {
+        use tower::ServiceExt;
+        let id = http::decode_issued(wire).unwrap().session_id;
+        let secret = std::fs::read_to_string(self.dir.join("api.token")).unwrap();
+        let request = axum::http::Request::delete(format!("/api/v1/sessions/{id}"))
+            .header("authorization", format!("Bearer {secret}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = self.api.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), 204);
     }
     fn ticket(&self, op: &str) -> Vec<u8> {
         let issued = self

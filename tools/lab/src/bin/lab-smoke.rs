@@ -118,8 +118,10 @@ async fn send(socket: &mut TerminalSocket, msg: ClientMessage) -> Result<()> {
 }
 
 async fn check_pty(socket: &mut TerminalSocket) -> Result<()> {
+    eprintln!("PTY ready, checking initial size");
     let mut bytes = 0;
     output_until(socket, &mut bytes, b"43 137").await?;
+    eprintln!("Checking PTY resize");
     send(
         socket,
         ClientMessage::Resize(TerminalSize::try_new(91, 27)?),
@@ -129,12 +131,14 @@ async fn check_pty(socket: &mut TerminalSocket) -> Result<()> {
         .send(Message::binary(b"stty size\r".as_slice()))
         .await?;
     output_until(socket, &mut bytes, b"27 91").await?;
+    eprintln!("Checking split UTF-8");
     socket
         .send(Message::binary(b"unicode\r".as_slice()))
         .await?;
     output_until(socket, &mut bytes, "\x1b[32m第七网络\x1b[0m".as_bytes()).await?;
     socket.send(Message::binary(b"wait\r".as_slice())).await?;
     output_until(socket, &mut bytes, b"Interrupt me").await?;
+    eprintln!("Checking interrupt");
     socket.send(Message::binary(vec![3])).await?;
     timeout(
         Duration::from_secs(4),
@@ -142,6 +146,7 @@ async fn check_pty(socket: &mut TerminalSocket) -> Result<()> {
     )
     .await??;
 
+    eprintln!("Checking exit status");
     socket.send(Message::binary(b"exit\r".as_slice())).await?;
     loop {
         match socket.next().await {
@@ -215,7 +220,11 @@ async fn run(dir: &Path, pty: bool) -> Result<()> {
     let text = String::from_utf8(terminal::encode_client(&attach)?)?;
     drop(attach);
     socket.send(Message::text(text)).await?;
-    let RelayMessage::Ready(ready) = event(&mut socket).await? else {
+    let response = event(&mut socket).await?;
+    if pty && let RelayMessage::Error(failure) = &response {
+        eprintln!("Setup refused: {:?}", failure.payload.code());
+    }
+    let RelayMessage::Ready(ready) = response else {
         return Err("expected ready".into());
     };
     if ready.request_id != request_id

@@ -1,0 +1,200 @@
+//! Slow or overproducing PTYs in the real web/control transport harness.
+use super::*;
+use dn7_protocol::{
+    types::ByteCount,
+    v1::{MAX_BINARY_BYTES, OUTPUT_WINDOW_BYTES, control::Accepted},
+};
+use dn7_relay::session::{Connection, Input, Output, Pty, PtyReader, PtyWriter, Target};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use tokio::sync::Notify;
+
+#[derive(Default)]
+struct State {
+    reads: AtomicUsize,
+    writes: AtomicUsize,
+    released: AtomicUsize,
+    blocked: Notify,
+}
+#[derive(Clone, Default)]
+struct Slow {
+    state: Arc<State>,
+    stream: bool,
+}
+
+struct Remote(Slow);
+impl Drop for Remote {
+    fn drop(&mut self) {
+        self.0.state.released.fetch_add(1, SeqCst);
+    }
+}
+impl Target for Slow {
+    type Connection = Self;
+    async fn connect(&self, _: &Accepted) -> Result<Self, ErrorCode> {
+        Ok(self.clone())
+    }
+}
+impl Connection for Slow {
+    type Reader = Remote;
+    type Writer = Self;
+    async fn open_pty(self, _: TerminalSize) -> Result<Pty<Remote, Self>, ErrorCode> {
+        Ok(Pty {
+            reader: Remote(self.clone()),
+            writer: self,
+            early: Default::default(),
+        })
+    }
+}
+impl PtyReader for Remote {
+    async fn read(&mut self) -> Result<Output, ErrorCode> {
+        if !self.0.stream {
+            return std::future::pending().await;
+        }
+        let value = self.0.state.reads.fetch_add(1, SeqCst) as u8;
+        Ok(Output::Data(vec![value; MAX_BINARY_BYTES].into()))
+    }
+}
+impl PtyWriter for Slow {
+    async fn write(&mut self, _: Input) -> Result<(), ErrorCode> {
+        self.state.writes.fetch_add(1, SeqCst);
+        self.state.blocked.notify_one();
+        std::future::pending().await
+    }
+}
+
+async fn frame(socket: &mut Socket, expected: u8, len: usize) {
+    let next = timeout(Duration::from_secs(2), socket.next())
+        .await
+        .unwrap();
+    let Some(Ok(Message::Binary(data))) = next else {
+        panic!("missing frame")
+    };
+    assert_eq!(data.len(), len);
+    assert!(data.iter().all(|&v| v == expected));
+}
+async fn ack(socket: &mut Socket, bytes: u64) {
+    let msg = Client::Ack(terminal::Ack {
+        consumed_bytes: ByteCount::new(bytes),
+    });
+    let text = String::from_utf8(terminal::encode_client(&msg).unwrap()).unwrap();
+    socket.send(Message::text(text)).await.unwrap();
+}
+async fn closed(socket: &mut Socket, reason: Reason) {
+    let reply = timeout(Duration::from_secs(1), event(socket))
+        .await
+        .unwrap();
+    assert!(matches!(reply,Reply::Closed(c) if c.reason==reason && c.exit_code.is_none()));
+}
+
+#[tokio::test]
+async fn full_window_renews_releases_only_acknowledged_bytes_and_remains_revocable() {
+    let target = Slow {
+        stream: true,
+        ..Default::default()
+    };
+    let rig = Rig::with_target(Fault::None, Duration::from_millis(1200), target).await;
+    let ticket = rig.ticket("full");
+    let (mut socket, _) = rig.open(&ticket).await;
+    assert!(matches!(event(&mut socket).await, Reply::Ready(_)));
+    let n = OUTPUT_WINDOW_BYTES as usize / MAX_BINARY_BYTES;
+    for i in 0..n {
+        frame(&mut socket, i as u8, MAX_BINARY_BYTES).await;
+    }
+    let state = &rig.target.state;
+    sleep(Duration::from_millis(1600)).await;
+    assert_eq!(state.reads.load(SeqCst), n);
+    assert_eq!(rig.state("full"), SessionState::Ready);
+    ack(&mut socket, 17).await;
+    frame(&mut socket, n as u8, 17).await;
+    ack(&mut socket, 17).await;
+    assert!(
+        timeout(Duration::from_millis(100), socket.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(state.reads.load(SeqCst), n + 1);
+    rig.revoke(&ticket).await;
+    closed(&mut socket, Reason::Revoked).await;
+    assert_eq!(state.released.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn stalled_target_write_is_dropped_on_revocation() {
+    let rig = Rig::with_target(Fault::None, Duration::from_secs(60), Slow::default()).await;
+    let wire = rig.ticket("stalled");
+    let (mut socket, _) = rig.open(&wire).await;
+    assert!(matches!(event(&mut socket).await, Reply::Ready(_)));
+    let state = &rig.target.state;
+    socket
+        .send(Message::binary(vec![1; MAX_BINARY_BYTES]))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), state.blocked.notified())
+        .await
+        .unwrap();
+    socket
+        .send(Message::binary(vec![2; MAX_BINARY_BYTES]))
+        .await
+        .unwrap();
+    rig.revoke(&wire).await;
+    closed(&mut socket, Reason::Revoked).await;
+    assert_eq!(state.writes.load(SeqCst), 1);
+    assert_eq!(state.released.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn overflow_and_invalid_receipts_end_only_the_affected_session() {
+    let rig = Rig::with_target(Fault::None, Duration::from_secs(60), Slow::default()).await;
+    let (mut active, _) = rig.open(&rig.ticket("other")).await;
+    assert!(matches!(event(&mut active).await, Reply::Ready(_)));
+    let (mut invalid, _) = rig.open(&rig.ticket("invalid")).await;
+    assert!(matches!(event(&mut invalid).await, Reply::Ready(_)));
+    ack(&mut invalid, 1).await;
+    assert!(
+        matches!(event(&mut invalid).await,Reply::Error(e) if e.payload.code()==ErrorCode::ProtocolInvalidState)
+    );
+    let (mut busy, _) = rig.open(&rig.ticket("overflow")).await;
+    assert!(matches!(event(&mut busy).await, Reply::Ready(_)));
+    for len in [MAX_BINARY_BYTES, MAX_BINARY_BYTES, 1] {
+        busy.send(Message::binary(vec![42; len])).await.unwrap();
+    }
+    assert!(
+        matches!(event(&mut busy).await,Reply::Error(e) if e.payload.code()==ErrorCode::ProtocolInvalidState)
+    );
+    close(&mut active).await;
+    assert_eq!(rig.target.state.writes.load(SeqCst), 1);
+    assert_eq!(rig.target.state.released.load(SeqCst), 3);
+}
+
+#[tokio::test]
+async fn drain_stops_admission_and_force_closes_at_shortened_deadline() {
+    let rig = Rig::start(Fault::None, Duration::from_secs(60)).await;
+    let (mut socket, _) = rig.open(&rig.ticket("active")).await;
+    assert!(matches!(event(&mut socket).await, Reply::Ready(_)));
+    rig.drain.request(Duration::from_secs(30));
+    assert!(
+        timeout(Duration::from_millis(80), socket.next())
+            .await
+            .is_err()
+    );
+    assert!(TcpStream::connect(rig.cfg.terminal).await.is_err());
+    assert_eq!(rig.counts(), (1, 1, 0));
+    rig.drain.request(Duration::ZERO);
+    closed(&mut socket, Reason::Disconnected).await;
+    assert_eq!(rig.counts(), (1, 1, 1));
+}
+
+#[tokio::test]
+async fn drain_during_pending_setup_never_opens_a_target() {
+    let rig = Rig::start(Fault::LoseConnecting, Duration::from_secs(60)).await;
+    let (mut socket, _) = rig.open(&rig.ticket("pending")).await;
+    timeout(Duration::from_secs(2), async {
+        while rig.state("pending") != SessionState::Connecting {
+            sleep(Duration::from_millis(5)).await;
+        }
+        rig.drain.request(Duration::from_secs(30));
+        assert!(matches!(event(&mut socket).await, Reply::Error(_)));
+    })
+    .await
+    .unwrap();
+    assert_eq!(rig.counts(), (0, 0, 0));
+}

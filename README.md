@@ -41,6 +41,12 @@ cargo test --frozen -p dn7-relay-lab --test processes
 
 The [process test](tools/lab/tests/processes.rs) picks loopback ports, creates disposable credentials and verifies that a 137 × 43 session reaches `ready` and closes on revocation. See the [lab guide](tools/lab/README.md) to run the three programs yourself.
 
+## Connection draining
+
+A running relay with an explicit policy stops admission on SIGTERM or Ctrl+C. The private ready probe then returns 503, the drain metric becomes 1, and pending setups stop. Established sessions remain subject to revocations and their lease deadlines throughout the grace period, at most five minutes. A second signal ends the grace period. The final close and state report have at most five additional seconds. No terminal bytes can be forwarded during this cleanup.
+
+The [pressure tests](tools/lab/tests/support/pressure.rs) cover a full output window, stalled input, excessive input, invalid cumulative receipts and drain cancellation.
+
 ## Production binary
 
 Build only the production package with `cargo build --frozen --release -p dn7-relay --bin dn7-relay`. The binary has two modes. Both refuse startup if the [node settings](src/config.rs) or required [TLS material](src/tls.rs) are missing or invalid.

@@ -163,6 +163,9 @@ impl Owner {
         } = pty;
         let mut writer = Some(writer);
         let mut queue = InputQueue::default();
+        let drain = self.drain.clone();
+        let end = drain.deadline();
+        tokio::pin!(end);
         // Each set has at most one entry. A renewal and both independent
         // writes may be outstanding while control messages keep flowing.
         let mut to_ssh = FuturesUnordered::new();
@@ -201,6 +204,7 @@ impl Owner {
             let may_read = early.is_empty() && to_web.is_empty() && credit > 0;
             tokio::select! {
                 biased;
+                _ = &mut end => return Err(RelayUnavailable),
                 _ = self.channel.closed() => return Err(RelayUnavailable),
                 event = self.events.recv() => {
                     if self.revoke(event.map_err(|_| RelayUnavailable)?) {

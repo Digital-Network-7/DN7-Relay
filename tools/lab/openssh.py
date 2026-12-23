@@ -77,8 +77,8 @@ def stop(child):
             child.wait(timeout=3)
 
 
-def launch(stack, argv):
-    child = subprocess.Popen(argv, stdin=subprocess.DEVNULL)
+def launch(stack, argv, stderr=None):
+    child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stderr=stderr)
     stack.callback(stop, child)
     return child
 
@@ -136,7 +136,7 @@ StrictModes yes
 MaxSessions 1
 LoginGraceTime 15
 ForceCommand {shlex.quote(sys.executable)} -I -S {shlex.quote(str(fixture))}
-LogLevel ERROR
+LogLevel VERBOSE
 """)
     return root, config, admin, ssh
 
@@ -155,6 +155,26 @@ def ready(admin, ssh):
         connection.close()
 
 
+def diagnostics(log):
+    """Only emit predeclared categories. Never dump SSH logs into CI."""
+    log.seek(0)
+    lines = log.read(32768).lower()
+    for token, label in (
+        (b"bad ownership", "authorization path ownership"),
+        (b"account is locked", "test account locked"),
+        (b"permission denied", "permission denied"),
+        (b"failed publickey", "key rejected"),
+        (b"accepted publickey", "key accepted"),
+        (b"not allowed", "local test account not permitted"),
+        (b"unable to negotiate", "negotiation failed"),
+        (b"starting session", "session started"),
+        (b"pty_allocate", "PTY allocation"),
+        (b"fatal:", "daemon error"),
+    ):
+        if token in lines:
+            print("OpenSSH fixture:", label, file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=Path("target/debug"))
@@ -169,12 +189,17 @@ def main():
     os.umask(0o077)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     with ExitStack() as stack:
-        work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="dn7-pty-"))).resolve()
+        # StrictModes checks ancestors up to the account's home. An absolute
+        # authorized_keys file under world-writable /tmp fails this check.
+        parent = pwd.getpwuid(os.getuid()).pw_dir if sys.platform == "linux" else None
+        work = Path(stack.enter_context(tempfile.TemporaryDirectory(
+            prefix="dn7-pty-", dir=parent))).resolve()
         if any(c in str(work) for c in ('"', "\n", "\r", "%", "\\")):
             raise RuntimeError("unsupported test directory")
         root, config, admin, ssh = configure(work, bindir, args.web)
+        log = stack.enter_context(tempfile.TemporaryFile(dir=work))
         children = [
-            launch(stack, [sshd, "-De", "-f", config]),
+            launch(stack, [sshd, "-De", "-f", config], stderr=log),
             launch(stack, [bindir / "lab-authority", "--openssh", root]),
             launch(stack, [bindir / "lab-relay", "--openssh", root]),
         ]
@@ -184,7 +209,11 @@ def main():
                 raise RuntimeError("loopback lab did not become ready")
             time.sleep(0.05)
         if args.check:
-            subprocess.run([bindir / "lab-smoke", "--pty", root], timeout=40, check=True)
+            try:
+                subprocess.run([bindir / "lab-smoke", "--pty", root], timeout=40, check=True)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                diagnostics(log)
+                raise
         else:
             print(f"DN7_LAB_DIR={root}", flush=True)
             while all(p.poll() is None for p in children):

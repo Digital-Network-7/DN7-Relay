@@ -5,6 +5,7 @@ pub use forwarding::{Input, Output, Pty, PtyReader, PtyWriter};
 
 use crate::{
     control::{Channel, RPC_TIMEOUT},
+    runtime::Drain,
     ws::Socket,
 };
 use dn7_protocol::{
@@ -122,6 +123,7 @@ impl Grant {
 
 struct Owner {
     machine: RelaySession,
+    drain: Drain,
     channel: Channel,
     events: broadcast::Receiver<Revoked>,
     id: SessionId,
@@ -160,6 +162,12 @@ impl Owner {
                 Err(_) => return Err(RelayUnavailable),
             }
         }
+        if self.drain.expired()
+            || (self.drain.is_draining()
+                && self.machine.state() != dn7_protocol::v1::session::RelayState::Forwarding)
+        {
+            return Err(RelayUnavailable);
+        }
         if !self.channel.alive() || Instant::now() >= self.deadline {
             return Err(RelayUnavailable);
         }
@@ -183,6 +191,7 @@ impl Owner {
             self.check()?;
             tokio::select! {
                 biased;
+                _ = self.drain.started() => return Err(RelayUnavailable),
                 _ = self.channel.closed() => return Err(RelayUnavailable),
                 item = self.events.recv() => {
                     if self.revoke(item.map_err(|_| RelayUnavailable)?) {
@@ -309,11 +318,12 @@ impl Owner {
     }
 }
 
-pub(crate) async fn serve<T: Target>(socket: Browser, channel: Channel, target: T) {
+pub(crate) async fn serve<T: Target>(socket: Browser, channel: Channel, target: T, drain: Drain) {
     let (mut out, mut reader) = socket.split();
     let mut machine = RelaySession::default();
     let first = tokio::select! {
         biased;
+        _ = drain.started() => return,
         _ = channel.closed() => return,
         result = timeout(Duration::from_secs(5), input(&mut reader)) => result,
     };
@@ -329,6 +339,7 @@ pub(crate) async fn serve<T: Target>(socket: Browser, channel: Channel, target: 
     let start = Instant::now();
     let mut owner = Owner {
         machine,
+        drain,
         events: channel.subscribe(),
         channel,
         id: attach.payload.session_id,
@@ -359,7 +370,7 @@ pub(crate) async fn serve<T: Target>(socket: Browser, channel: Channel, target: 
         Some(Reason::Exit)
     } else if entered && owner.revoke_reason.is_some() {
         owner.revoke_reason
-    } else if entered && !owner.channel.alive() {
+    } else if entered && (!owner.channel.alive() || owner.drain.expired()) {
         Some(Reason::Disconnected)
     } else if entered && Instant::now() >= owner.deadline {
         Some(Reason::Timeout)
