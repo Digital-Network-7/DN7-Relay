@@ -1,11 +1,13 @@
 //! Accounting for logical payload writes. The session and lease stop new
 //! traffic. Evidence about an already issued write lives independently.
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard},
 };
 use uuid::Uuid;
 
+pub mod pacing;
+use pacing::{Access, Traffic};
 const MAX_WRITE: usize = 64 * 1024;
 const MAX_TASKS: usize = 256;
 
@@ -91,7 +93,7 @@ struct State {
     high_allowance: u64,
     next: u64,
     totals: Totals,
-    active: HashSet<Uuid>,
+    active: HashMap<Uuid, Arc<()>>,
     pending: HashSet<(Uuid, Direction)>,
 }
 
@@ -110,7 +112,7 @@ impl Ledger {
             high_allowance,
             next: 1,
             totals: Totals::default(),
-            active: HashSet::new(),
+            active: HashMap::new(),
             pending: HashSet::new(),
         }))))
     }
@@ -129,21 +131,42 @@ impl Ledger {
         if id.is_nil()
             || state.active.len() >= MAX_TASKS
             || state.pending.iter().any(|(task, _)| *task == id)
-            || !state.active.insert(id)
+            || state.active.contains_key(&id)
         {
             return Err(Error::State);
         }
+        let generation = Arc::new(());
+        state.active.insert(id, generation.clone());
         Ok(Task {
-            ledger: self.clone(),
-            id,
+            writer: Writer {
+                ledger: self.clone(),
+                id,
+                generation,
+                access: None,
+            },
             stopped: false,
         })
     }
 }
 
-pub struct Task {
+#[derive(Clone)]
+struct Writer {
     ledger: Ledger,
     id: Uuid,
+    generation: Arc<()>,
+    access: Option<Access>,
+}
+impl Writer {
+    fn live(&self, state: &State) -> bool {
+        state
+            .active
+            .get(&self.id)
+            .is_some_and(|active| Arc::ptr_eq(active, &self.generation))
+    }
+}
+
+pub struct Task {
+    writer: Writer,
     stopped: bool,
 }
 
@@ -151,8 +174,11 @@ impl Task {
     pub fn stop(&mut self) {
         if !self.stopped {
             self.stopped = true;
-            if let Ok(mut state) = self.ledger.lock() {
-                state.active.remove(&self.id);
+            if let Ok(mut state) = self.writer.ledger.lock() {
+                state.active.remove(&self.writer.id);
+            }
+            if let Some(access) = &self.writer.access {
+                access.cancel(&self.writer)
             }
         }
     }
@@ -162,14 +188,43 @@ impl Task {
         bytes: usize,
         high: bool,
     ) -> Result<Reservation> {
-        if self.stopped {
+        if self.stopped || self.writer.access.is_some() {
             return Err(Error::State);
         }
+        self.writer.reserve(direction, bytes, high)
+    }
+
+    /// Request a slice of a validated payload. The caller consumes the
+    /// returned length and re-enters scheduling for the remainder. Dropping
+    /// a pending operation cancels it synchronously without a detached job.
+    pub fn schedule(
+        &self,
+        direction: Direction,
+        traffic: Traffic,
+        bytes: usize,
+    ) -> impl Future<Output = Result<Reservation>> + Send + 'static {
+        let writer = self.writer.clone();
+        async move {
+            if !(1..=MAX_WRITE).contains(&bytes) {
+                return Err(Error::Capacity);
+            }
+            match &writer.access {
+                Some(access) => access.acquire(&writer, direction, traffic, bytes).await,
+                None => writer.reserve(direction, bytes, false),
+            }
+        }
+    }
+}
+impl Writer {
+    fn reserve(&self, direction: Direction, bytes: usize, high: bool) -> Result<Reservation> {
         if !(1..=MAX_WRITE).contains(&bytes) {
             return Err(Error::Capacity);
         }
         let len = bytes as u64;
         let mut state = self.ledger.lock()?;
+        if !self.live(&state) {
+            return Err(Error::State);
+        }
         let slot = (self.id, direction);
         if state.pending.len() >= 2 * MAX_TASKS || state.pending.contains(&slot) {
             return Err(Error::State);
@@ -198,6 +253,7 @@ impl Task {
             state.totals.high_speed.pending += len;
         }
         Ok(Reservation {
+            gate: self.access.as_ref().map(Access::gate),
             receipt: Receipt(Arc::new(Record {
                 ledger: self.ledger.clone(),
                 id,
@@ -292,14 +348,25 @@ impl Receipt {
 /// A queued operation holds credit. Dropping it before the first transport
 /// poll releases all bytes. After start, cancellation freezes unproven bytes.
 pub struct Reservation {
+    gate: Option<pacing::Gate>,
     receipt: Receipt,
 }
 impl Reservation {
+    /// Size of this non-empty write, potentially smaller than requested.
+    pub fn bytes(&self) -> usize {
+        self.receipt.0.len as usize
+    }
+    pub fn high_speed(&self) -> bool {
+        self.receipt.0.high
+    }
     pub fn start(&mut self) -> Result<Receipt> {
+        if let Some(gate) = &self.gate {
+            gate.check()?
+        }
         let record = &self.receipt.0;
         let mut progress = record.progress.lock().map_err(|_| Error::Unavailable)?;
         if !matches!(*progress, Progress::Reserved)
-            || !record.ledger.lock()?.active.contains(&record.id.task)
+            || !record.ledger.lock()?.active.contains_key(&record.id.task)
         {
             return Err(Error::State);
         }
@@ -340,7 +407,8 @@ impl Drop for Reservation {
 #[derive(Clone)]
 pub struct LocalBooks {
     instance: Uuid,
-    accounts: Arc<Mutex<std::collections::HashMap<String, Ledger>>>,
+    accounts: Arc<Mutex<HashMap<String, Ledger>>>,
+    pacer: Option<pacing::Pacer>,
 }
 impl LocalBooks {
     pub fn new(instance: Uuid) -> Result<Self> {
@@ -350,13 +418,18 @@ impl LocalBooks {
         Ok(Self {
             instance,
             accounts: Arc::default(),
+            pacer: None,
         })
     }
 
     pub fn begin(&self, reference: &str, task: Uuid) -> Result<Task> {
         let mut accounts = self.accounts.lock().map_err(|_| Error::Unavailable)?;
         if !accounts.contains_key(reference) {
-            if accounts.len() >= 1024 || reference.is_empty() || reference.len() > 128 {
+            if self.pacer.is_some()
+                || accounts.len() >= 1024
+                || reference.is_empty()
+                || reference.len() > 128
+            {
                 return Err(Error::Capacity);
             }
             // Local observations never allocate paid high-speed credit.
@@ -370,20 +443,25 @@ impl LocalBooks {
             )?;
             accounts.insert(reference.to_owned(), ledger);
         }
-        accounts
-            .get(reference)
-            .ok_or(Error::Unavailable)?
-            .open(task)
+        let ledger = accounts.get(reference).ok_or(Error::Unavailable)?;
+        let mut task = ledger.open(task)?;
+        if let Some(pacer) = &self.pacer {
+            let allocation = ledger.lock()?.scope.allocation;
+            task.writer.access = Some(pacer.access(allocation)?);
+        }
+        Ok(task)
     }
 
     pub fn totals(&self) -> Result<Totals> {
         let accounts = self.accounts.lock().map_err(|_| Error::Unavailable)?;
         let mut total = Totals::default();
         for ledger in accounts.values() {
-            let mut counts = ledger.totals()?;
-            for direction in [Direction::Upload, Direction::Download] {
-                let v = counts.bytes(direction);
-                let dst = total.bytes(direction);
+            let counts = ledger.totals()?;
+            for (dst, v) in [
+                (&mut total.upload, &counts.upload),
+                (&mut total.download, &counts.download),
+                (&mut total.high_speed, &counts.high_speed),
+            ] {
                 dst.confirmed = dst
                     .confirmed
                     .checked_add(v.confirmed)

@@ -1,0 +1,375 @@
+//! Deterministic, joint upload / download accounting under a virtual clock.
+use dn7_relay::usage::{
+    Direction::{self, Download, Upload},
+    Error, LocalBooks, Proof, Task,
+    pacing::{
+        Node, Rate, Share,
+        Traffic::{self, File, Terminal},
+    },
+};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::time::{Instant, advance};
+use uuid::Uuid;
+
+fn node(rate: u64) -> Node {
+    Node {
+        rate: Rate::quarter_second(rate).unwrap(),
+        forwarding_bytes: u64::MAX,
+        expires: Instant::now() + Duration::from_secs(3600),
+    }
+}
+fn share(rate: u64, priority: u8) -> Share {
+    Share {
+        allocation: Uuid::new_v4(),
+        period: 202612,
+        priority,
+        rate: Rate::quarter_second(rate).unwrap(),
+        high_bytes: u64::MAX,
+        overage: None,
+    }
+}
+fn policy(n: Node, shares: &[(&str, Share)]) -> LocalBooks {
+    LocalBooks::provisioned(
+        Uuid::new_v4(),
+        n,
+        shares.iter().map(|(s, v)| (s.to_string(), *v)),
+    )
+    .unwrap()
+}
+fn start(books: &LocalBooks, reference: &str) -> Task {
+    books.begin(reference, Uuid::new_v4()).unwrap()
+}
+
+#[derive(Debug, Copy, Clone)]
+struct Sample {
+    at: Instant,
+    n: u64,
+    fast: bool,
+}
+async fn copy(task: &Task, dir: Direction, lane: Traffic, bytes: usize) -> Vec<Sample> {
+    let original = (0..bytes).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    let mut written = Vec::new();
+    let mut trace = Vec::new();
+    while written.len() < bytes {
+        let mut permit = task
+            .schedule(dir, lane, (bytes - written.len()).min(65536))
+            .await
+            .unwrap();
+        let n = permit.bytes();
+        assert!(n > 0 && n <= 16384);
+        permit.start().unwrap();
+        trace.push(Sample {
+            at: Instant::now(),
+            n: n as u64,
+            fast: permit.high_speed(),
+        });
+        written.extend_from_slice(&original[written.len()..][..n]);
+        permit.confirm_all().unwrap();
+    }
+    assert_eq!(original, written);
+    trace
+}
+
+// Check every contiguous interval of the actual grants, including a zero
+// duration burst and intervals that start after the initial burst.
+fn envelope(trace: &[Sample], rate: Rate) {
+    assert!(!trace.is_empty());
+    for start in 0..trace.len() {
+        let mut n = 0;
+        for sample in &trace[start..] {
+            n += u128::from(sample.n);
+            let elapsed = (sample.at - trace[start].at).as_nanos();
+            let upper =
+                elapsed * u128::from(rate.bps()) / 8_000_000_000 + u128::from(rate.burst_bytes());
+            assert!(
+                n <= upper,
+                "{n} bytes > {upper} after {elapsed} ns at {rate:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn v07_four_kib_high_speed_then_shared_overage_without_reordering() {
+    let mut a = share(1_000_000, 2);
+    assert_eq!(a.rate.burst_bytes(), 31250);
+    a.high_bytes = 4096;
+    a.overage = Some(Rate::quarter_second(128_000).unwrap());
+    let books = policy(node(30_000_000), &[("alice", a)]);
+    let first = start(&books, "alice");
+    let second = start(&books, "alice");
+    let now = Instant::now();
+    let (mut trace, other) = tokio::join!(
+        copy(&first, Download, Terminal, 32768),
+        copy(&second, Upload, File, 65536)
+    );
+    trace.extend(other);
+    trace.sort_by_key(|s| s.at);
+    let slow: Vec<_> = trace.iter().copied().filter(|s| !s.fast).collect();
+    assert_eq!(
+        trace.iter().filter(|s| s.fast).map(|s| s.n).sum::<u64>(),
+        4096
+    );
+    envelope(&trace, a.rate);
+    envelope(&slow, a.overage.unwrap());
+    assert!((Duration::from_millis(5638)..Duration::from_secs(6)).contains(&now.elapsed()));
+    let total = books.totals().unwrap();
+    assert_eq!(total.high_speed.confirmed, 4096);
+    assert_eq!(total.upload.confirmed, 65536);
+    assert_eq!(total.download.confirmed, 32768);
+    assert_eq!(total.high_speed.pending + total.high_speed.unknown, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn steady_traffic_cannot_multiply_the_burst_by_direction_or_session_count() {
+    let a = share(1_000_000, 1);
+    let books = policy(node(200_000_000), &[("owner", a)]);
+    let t = start(&books, "owner");
+    let f = start(&books, "owner");
+    let (mut all, rx, up, down) = tokio::join!(
+        copy(&t, Upload, Terminal, 32768),
+        copy(&t, Download, Terminal, 32768),
+        copy(&f, Upload, File, 65536),
+        copy(&f, Download, File, 65536)
+    );
+    all.extend(rx);
+    all.extend(up);
+    all.extend(down);
+    all.sort_by_key(|s| s.at);
+    envelope(&all, a.rate);
+    assert_eq!(books.totals().unwrap().high_speed.confirmed, 196608);
+    drop((f, t));
+    let fresh = start(&books, "owner");
+    all.extend(copy(&fresh, Download, Terminal, 32768).await);
+    envelope(&all, a.rate);
+}
+
+#[tokio::test(start_paused = true)]
+async fn weighted_lanes_rotate_accounts_before_tasks_and_keep_the_last_lane_moving() {
+    let mut n = node(8000);
+    n.rate = Rate::new(8000, 1).unwrap();
+    let books = policy(
+        n,
+        &[
+            ("one", share(30_000_000, 1)),
+            ("two", share(30_000_000, 1)),
+            ("three", share(30_000_000, 2)),
+            ("four", share(10_000_000, 3)),
+        ],
+    );
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut jobs = tokio::task::JoinSet::new();
+    for (index, key) in ["one", "one", "one", "two", "three", "four"]
+        .into_iter()
+        .enumerate()
+    {
+        let t = start(&books, key);
+        let log = log.clone();
+        jobs.spawn(async move {
+            for _ in 0..50 {
+                let mut r = t.schedule(Download, File, 1).await.unwrap();
+                r.start().unwrap();
+                log.lock().unwrap().push(index);
+                r.confirm_all().unwrap();
+            }
+        });
+    }
+    while let Some(t) = jobs.join_next().await {
+        t.unwrap()
+    }
+    let log = log.lock().unwrap();
+    let mut count = [0; 6];
+    for i in &log[1..71] {
+        count[*i] += 1
+    }
+    assert_eq!(&count[3..], &[20, 20, 10]);
+    assert_eq!(count[..3].iter().sum::<i32>(), 20);
+    assert!(count[..3].iter().all(|v| (6..=7).contains(v)));
+    assert_eq!(log.len(), 300);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_an_unstarted_waiter_never_resurrects_a_task_id() {
+    let mut n = node(8000);
+    n.rate = Rate::new(32, 1).unwrap();
+    let books = policy(n, &[("one", share(1000, 2))]);
+    let id = Uuid::new_v4();
+    let mut task = books.begin("one", id).unwrap();
+    copy(&task, Upload, File, 1).await;
+    let not_polled = task.schedule(Download, Terminal, 10);
+    let mut waiting = Box::pin(task.schedule(Upload, Terminal, 1));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    let mut duplicate = Box::pin(task.schedule(Upload, Terminal, 1));
+    assert!(matches!(
+        futures_util::poll!(&mut duplicate),
+        std::task::Poll::Ready(Err(Error::State))
+    ));
+    let other = start(&books, "one");
+    let mut next = Box::pin(other.schedule(Download, File, 1));
+    assert!(futures_util::poll!(&mut next).is_pending());
+    task.stop();
+    let _replacement = books.begin("one", id).unwrap();
+    assert!(matches!(waiting.await, Err(Error::State)));
+    assert!(matches!(not_polled.await, Err(Error::State)));
+    let mut grant = next.await.unwrap();
+    grant.start().unwrap();
+    grant.confirm_all().unwrap();
+    assert_eq!(books.totals().unwrap().high_speed.confirmed, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_head_wakes_an_already_waiting_neighbor() {
+    let mut n = node(32);
+    n.forwarding_bytes = 2;
+    let books = policy(n, &[("owner", share(32, 1))]);
+    let t = start(&books, "owner");
+    copy(&t, Download, File, 1).await;
+    let mut first = Box::pin(t.schedule(Upload, File, 1));
+    let mut next = Box::pin(t.schedule(Download, File, 1));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut next).is_pending());
+    drop(first);
+    let mut r = tokio::time::timeout(Duration::from_millis(300), next)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!books.admits());
+    r.start().unwrap();
+    r.confirm_all().unwrap();
+    assert_eq!(books.remaining(), Ok(Some(0)));
+    assert!(matches!(
+        t.schedule(Upload, File, 1).await,
+        Err(Error::Capacity)
+    ));
+    assert!(books.begin("owner", Uuid::new_v4()).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn deadline_and_meter_loss_preempt_sleep_and_refuse_unused_grants() {
+    for force in [false, true] {
+        let books = policy(node(32), &[("owner", share(32, 1))]);
+        let mut t = start(&books, "owner");
+        let mut reserved = t.schedule(Download, Terminal, 1).await.unwrap();
+        let mut waiting = Box::pin(t.schedule(Upload, Terminal, 1));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        let originally = Instant::now();
+        books
+            .drain_at(originally + Duration::from_millis(30))
+            .unwrap();
+        books.drain_at(originally + Duration::from_secs(2)).unwrap();
+        assert!(!books.admits());
+        assert!(books.begin("owner", Uuid::new_v4()).is_err());
+        if force {
+            books.hard_stop().unwrap()
+        }
+        assert!(matches!(waiting.await, Err(Error::Capacity)));
+        books.expired().await;
+        assert!(originally.elapsed() <= Duration::from_millis(if force { 1 } else { 31 }));
+        assert!(matches!(reserved.start(), Err(Error::Capacity)));
+        assert!(matches!(t.reserve(Upload, 1, false), Err(Error::State)));
+        drop(reserved);
+        let totals = books.totals().unwrap();
+        assert_eq!(totals.high_speed, Default::default());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unconfirmed_credit_stays_frozen_and_only_proven_failure_releases_it() {
+    let mut a = share(1_000_000, 1);
+    a.high_bytes = 12;
+    let books = policy(node(30_000_000), &[("a", a)]);
+    let first = start(&books, "a");
+    let next = start(&books, "a");
+    let mut issued = first.schedule(Download, Terminal, 300).await.unwrap();
+    assert_eq!(issued.bytes(), 12);
+    let receipt = issued.start().unwrap();
+    drop(issued);
+    drop(first);
+    assert!(matches!(
+        next.schedule(Upload, File, 1).await,
+        Err(Error::Capacity)
+    ));
+    let proof = Proof {
+        confirmed: 3,
+        unknown: 4,
+    };
+    assert!(receipt.reconcile(proof).unwrap());
+    assert!(!receipt.reconcile(proof).unwrap());
+    assert!(
+        receipt
+            .reconcile(Proof {
+                confirmed: 9,
+                unknown: 0
+            })
+            .is_err()
+    );
+    let mut r = next.schedule(Upload, File, 6).await.unwrap();
+    assert_eq!(r.bytes(), 5);
+    r.start().unwrap();
+    r.confirm_all().unwrap();
+    assert_eq!(books.totals().unwrap().high_speed.confirmed, 8);
+    assert_eq!(books.totals().unwrap().high_speed.unknown, 4);
+    assert!(matches!(
+        next.schedule(Download, Terminal, 1).await,
+        Err(Error::Capacity)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn small_interactive_input_gets_a_turn_without_starving_background_work() {
+    let n = node(32);
+    let books = policy(n, &[("a", share(8000, 1))]);
+    let first = start(&books, "a");
+    let second = start(&books, "a");
+    copy(&first, Upload, File, 1).await;
+    let mut bulk = Box::pin(first.schedule(Download, File, 4096));
+    assert!(futures_util::poll!(&mut bulk).is_pending());
+    let mut key = Box::pin(second.schedule(Upload, Terminal, 1));
+    assert!(futures_util::poll!(&mut key).is_pending());
+    advance(Duration::from_millis(250)).await;
+    let mut input = key.await.unwrap();
+    input.start().unwrap();
+    input.confirm_all().unwrap();
+    let mut more = Box::pin(second.schedule(Upload, Terminal, 1));
+    assert!(futures_util::poll!(&mut more).is_pending());
+    advance(Duration::from_millis(250)).await;
+    let mut next = bulk.await.unwrap();
+    next.start().unwrap();
+    next.confirm_all().unwrap();
+    assert_eq!(books.totals().unwrap().download.confirmed, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn isolated_scopes_and_bad_policy_fail_closed() {
+    assert!(Rate::new(1_000_000, 31_251).is_err());
+    assert!(Rate::quarter_second(31).is_err());
+    let mut s = share(10_000_000, 3);
+    let make = |items: Vec<(&str, Share)>| {
+        LocalBooks::provisioned(
+            Uuid::new_v4(),
+            node(200_000_000),
+            items
+                .into_iter()
+                .map(|(name, item)| (name.to_owned(), item)),
+        )
+    };
+    assert!(make(vec![("a", s), ("b", s)]).is_err());
+    assert!(make(vec![("a", s), ("a", share(10_000_000, 3))]).is_err());
+    let books = make(vec![("a", s)]).unwrap();
+    assert!(books.begin("b", Uuid::new_v4()).is_err());
+    let task = start(&books, "a");
+    for invalid in [0, 65537] {
+        assert!(matches!(
+            task.schedule(Download, File, invalid).await,
+            Err(Error::Capacity)
+        ));
+    }
+    s.priority = 0;
+    assert!(make(vec![("a", s)]).is_err());
+    s.priority = 1;
+    s.overage = Some(Rate::quarter_second(11_000_000).unwrap());
+    assert!(make(vec![("a", s)]).is_err());
+}

@@ -1,0 +1,287 @@
+//! One bounded demand per task and direction. A ticket carries no payload,
+//! owns its place in the queue and releases it on cancellation. There is no
+//! timer task per node and no grant can be issued on a forgotten background job.
+use super::rate::Bucket;
+use super::*;
+use std::collections::VecDeque;
+use tokio::time::sleep_until;
+
+const SLICE: usize = 16 * 1024;
+const SHORT: usize = 1024;
+const LIMIT: usize = 1024;
+// First, second and third priority each get a turn. Additional turns for
+// higher priorities never prevent lower-priority accounts from making progress.
+const ORDER: [u8; 7] = [1, 2, 3, 1, 2, 1, 1];
+
+struct Account {
+    ledger: Ledger,
+    rate: Bucket,
+    low: Option<Bucket>,
+    priority: u8,
+    served: u64,
+    previous_short: bool,
+}
+struct Bid {
+    id: u64,
+    account: Uuid,
+    task: Arc<()>,
+    direction: Direction,
+    short: bool,
+    bytes: u64,
+    signal: Arc<Notify>,
+}
+
+struct Plan {
+    // Earliest eligibility, weighted lane, account rotation, interactive
+    // opportunity and finally task order. Never prioritize by connection count.
+    order: (Instant, usize, u64, bool, u64),
+    n: u64,
+    high: bool,
+    index: usize,
+}
+
+pub(super) struct Engine {
+    node: Bucket,
+    pub(super) remaining: u64,
+    accounts: HashMap<Uuid, Account>,
+    queue: VecDeque<Bid>,
+    next: u64,
+    cursor: usize,
+    served: u64,
+}
+
+impl Engine {
+    pub(super) fn new(node: Node, now: Instant) -> Self {
+        Self {
+            node: Bucket::full(node.rate, now),
+            remaining: node.forwarding_bytes,
+            accounts: HashMap::new(),
+            queue: VecDeque::new(),
+            next: 1,
+            cursor: 0,
+            served: 0,
+        }
+    }
+    pub(super) fn add(&mut self, share: Share, ledger: Ledger, now: Instant) -> Result<()> {
+        if self.accounts.contains_key(&share.allocation) {
+            return Err(Error::Capacity);
+        }
+        self.accounts.insert(
+            share.allocation,
+            Account {
+                ledger,
+                rate: Bucket::full(share.rate, now),
+                low: share.overage.map(|rate| Bucket::full(rate, now)),
+                priority: share.priority,
+                served: 0,
+                previous_short: false,
+            },
+        );
+        Ok(())
+    }
+    // Wake a surviving owner to take over scheduling. It will either proceed
+    // itself or wake the one chosen by the current eligibility calculation.
+    fn signal(&self) {
+        if let Some(bid) = self.queue.front() {
+            bid.signal.notify_one()
+        }
+    }
+    pub(super) fn cancel(&mut self, writer: &Writer) {
+        let before = self.queue.len();
+        self.queue.retain(|bid| {
+            if Arc::ptr_eq(&bid.task, &writer.generation) {
+                bid.signal.notify_one();
+                false
+            } else {
+                true
+            }
+        });
+        if self.queue.len() != before {
+            self.signal()
+        }
+    }
+    fn choose(&mut self, now: Instant) -> Result<Plan> {
+        if self.remaining == 0 {
+            return Err(Error::Capacity);
+        }
+        let node_available = self.node.available(now)?.min(self.remaining);
+        let mut best: Option<Plan> = None;
+        for (index, bid) in self.queue.iter().enumerate() {
+            let account = self.accounts.get_mut(&bid.account).ok_or(Error::State)?;
+            let allowance = account.ledger.available_high_speed()?;
+            let high = allowance > 0;
+            let requested = if high {
+                bid.bytes.min(allowance)
+            } else {
+                bid.bytes
+            };
+            let mut n = requested.min(node_available);
+            let mut at = now;
+            if node_available == 0 {
+                at = at.max(self.node.wake(requested))
+            }
+            let available = account.rate.available(now)?;
+            if available == 0 {
+                at = at.max(account.rate.wake(requested))
+            }
+            n = n.min(available);
+            if !high {
+                if let Some(slow) = &mut account.low {
+                    let available = slow.available(now)?;
+                    if available == 0 {
+                        at = at.max(slow.wake(requested))
+                    }
+                    n = n.min(available);
+                } else {
+                    // A missing excess allowance is a refusal, never an
+                    // unbounded sleep or silent promotion to the high rate.
+                    n = 0;
+                    at = now;
+                }
+            }
+            let turn = (0..ORDER.len())
+                .find(|i| ORDER[(self.cursor + i) % ORDER.len()] == account.priority)
+                .ok_or(Error::State)?;
+            let order = (
+                at,
+                turn,
+                account.served,
+                account.previous_short || !bid.short,
+                bid.id,
+            );
+            if best.as_ref().is_none_or(|current| order < current.order) {
+                best = Some(Plan {
+                    order,
+                    n,
+                    high,
+                    index,
+                })
+            }
+        }
+        best.ok_or(Error::State)
+    }
+
+    fn step(&mut self, id: u64, writer: &Writer) -> Result<Step> {
+        if !self.queue.iter().any(|bid| bid.id == id) {
+            return Err(Error::State);
+        }
+        let now = Instant::now();
+        let plan = self.choose(now)?;
+        let bid = &self.queue[plan.index];
+        if bid.id != id {
+            bid.signal.notify_one();
+            return Ok(Step::AwaitTurn);
+        }
+        if plan.order.0 > now {
+            return Ok(Step::Sleep(plan.order.0));
+        }
+        if plan.n == 0 {
+            return Err(Error::Capacity);
+        }
+        let account = self.accounts.get_mut(&bid.account).ok_or(Error::State)?;
+        let next = self.served.checked_add(1).ok_or(Error::Capacity)?;
+        // No network await or payload copying under either lock. The ledger
+        // never calls back into the queue. No bucket is spent on a failed
+        // reservation or on a waiting task that was revoked.
+        let reservation = writer.reserve(bid.direction, plan.n as usize, plan.high)?;
+        self.node.consume(plan.n)?;
+        self.remaining -= plan.n;
+        account.rate.consume(plan.n)?;
+        if !plan.high {
+            account.low.as_mut().ok_or(Error::State)?.consume(plan.n)?
+        }
+        account.previous_short = bid.short;
+        account.served = next;
+        self.served = next;
+        self.cursor = (self.cursor + plan.order.1 + 1) % ORDER.len();
+        self.queue.remove(plan.index);
+        self.signal();
+        Ok(Step::Grant(reservation))
+    }
+}
+enum Step {
+    AwaitTurn,
+    Sleep(Instant),
+    Grant(Reservation),
+}
+pub(super) struct Ticket {
+    engine: Arc<Mutex<Engine>>,
+    signal: Arc<Notify>,
+    id: u64,
+    done: bool,
+}
+impl Ticket {
+    pub(super) fn join(
+        access: &Access,
+        writer: &Writer,
+        direction: Direction,
+        traffic: Traffic,
+        bytes: usize,
+    ) -> Result<Self> {
+        let mut engine = access.pacer.inner.lock().map_err(|_| Error::Unavailable)?;
+        if engine.queue.len() >= LIMIT {
+            return Err(Error::Capacity);
+        }
+        if engine
+            .queue
+            .iter()
+            .any(|bid| bid.direction == direction && Arc::ptr_eq(&bid.task, &writer.generation))
+        {
+            return Err(Error::State);
+        }
+        {
+            let state = writer.ledger.lock()?;
+            if !writer.live(&state) || state.pending.contains(&(writer.id, direction)) {
+                return Err(Error::State);
+            }
+        }
+        let id = engine.next;
+        engine.next = engine.next.checked_add(1).ok_or(Error::Capacity)?;
+        let signal = Arc::new(Notify::new());
+        engine.queue.push_back(Bid {
+            id,
+            account: access.allocation,
+            task: writer.generation.clone(),
+            direction,
+            short: traffic == Traffic::Terminal && bytes <= SHORT,
+            bytes: bytes.min(SLICE) as u64,
+            signal: signal.clone(),
+        });
+        Ok(Self {
+            engine: access.pacer.inner.clone(),
+            signal,
+            id,
+            done: false,
+        })
+    }
+    pub(super) async fn acquire(&mut self, writer: &Writer) -> Result<Reservation> {
+        loop {
+            let step = self
+                .engine
+                .lock()
+                .map_err(|_| Error::Unavailable)?
+                .step(self.id, writer)?;
+            match step {
+                Step::AwaitTurn => self.signal.notified().await,
+                Step::Sleep(at) => {
+                    tokio::select! {_=sleep_until(at)=>(),_=self.signal.notified()=>()}
+                }
+                Step::Grant(reservation) => {
+                    self.done = true;
+                    return Ok(reservation);
+                }
+            }
+        }
+    }
+}
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if !self.done
+            && let Ok(mut engine) = self.engine.lock()
+            && let Some(index) = engine.queue.iter().position(|bid| bid.id == self.id)
+        {
+            engine.queue.remove(index);
+            engine.signal();
+        }
+    }
+}

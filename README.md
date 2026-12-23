@@ -57,6 +57,14 @@ The loopback `/metrics` endpoint exports `dn7_payload_bytes_confirmed_total`, `d
 
 The [ledger](src/usage.rs) reserves each operation against the current instance, allocation, period, task, direction and sequence. A cancelled operation that never started releases its credit. Started writes without evidence of completion remain uncertain. A later receipt can narrow that uncertainty once per confirmed byte, including after revocation. [Regression tests](tests/usage.rs) cover duplicate and conflicting notifications. The local counters span one boot, expose no account or device identifiers, and do not determine charges. Durable reporting and reconciliation across nodes need a Server allocation.
 
+## Shared pacing
+
+[The scheduler](src/usage/pacing/mod.rs) supports preallocated shares. Each share binds an account reference and a period to a rate, burst, priority, high-speed allowance and optional reduced rate. Uploads and downloads use one aggregate bucket. Every grant also consumes the node’s independent forwarding capacity. Rates use bits per second. Bursts use bytes and cannot exceed 250 ms at the authorized rate. The authority must partition the budgets before giving another instance or role a share.
+
+When all three priority lanes are eligible, the queue rotates them at 4:2:1. It rotates accounts within each lane before selecting tasks. A short terminal message can move to the front of its account once, followed by FIFO service. Each write respects the remaining credit, high-speed boundary and a 16 KiB quantum. Task cancellation removes queued demands. A hard stop prevents new writes. Issued node permits stay spent even after cancellation. Account usage counts only confirmed payload.
+
+Run `cargo test --frozen --test pacing` for [joint bandwidth and cancellation tests](tests/pacing.rs). The 1 Mbps test rate and 4 KiB remaining allowance are synthetic inputs. These simulations do not measure ISP usage or enable paid service.
+
 ## SFTP operations
 
 The [file adapter](src/files/sftp.rs) takes one authenticated SFTP V3 subsystem, a transfer grant and a preconfigured starting directory. It checks path components, directory permissions and raw UTF-8 names. It refuses to follow links, truncate listings or replace existing files. The target must enforce root isolation under a dedicated restricted account and exclude untrusted concurrent writers. SFTP V3 path checks alone cannot provide these guarantees or a snapshot for downloads.
