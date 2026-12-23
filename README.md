@@ -55,7 +55,7 @@ A remote status, signal or EOF stops new client input and cancels the pending SS
 
 The loopback `/metrics` endpoint exports `dn7_payload_bytes_confirmed_total`, `dn7_payload_bytes_pending` and `dn7_payload_bytes_unknown` by direction. Upload counts terminal payload accepted by the SSH channel writer. Download counts output successfully written to the browser transport. Neither counter proves execution at the remote host or rendering at the client. Headers, resizes, heartbeats, acknowledgments and transport overhead are excluded.
 
-The [ledger](src/usage.rs) reserves each operation against the current instance, allocation, period, task, direction and sequence. A cancelled operation that never started releases its credit. Started writes without evidence of completion remain uncertain. A later receipt can narrow that uncertainty once per confirmed byte, including after revocation. [Regression tests](tests/usage.rs) cover duplicate and conflicting notifications. The local counters span one boot, expose no account or device identifiers, and do not determine charges. Durable reporting and reconciliation across nodes need a Server allocation.
+The [ledger](src/usage.rs) reserves each operation against the current instance, allocation, period, task, direction and sequence. A cancelled operation that never started releases its credit. Started writes without evidence of completion remain uncertain. A later receipt can narrow that uncertainty once per confirmed byte, including after revocation. [Regression tests](tests/usage.rs) cover duplicate and conflicting notifications. The local counters span one boot, expose no account or device identifiers, and do not determine charges. Use online account metering below for durable Server evidence across roles.
 
 ## Shared pacing
 
@@ -64,6 +64,25 @@ The [ledger](src/usage.rs) reserves each operation against the current instance,
 When all three priority lanes are eligible, the queue rotates them at 4:2:1. It rotates accounts within each lane before selecting tasks. A short terminal message can move to the front of its account once, followed by FIFO service. Each write respects the remaining credit, high-speed boundary and a 16 KiB quantum. Task cancellation removes queued demands. A hard stop prevents new writes. Issued node permits stay spent even after cancellation. Account usage counts only confirmed payload.
 
 Run `cargo test --frozen --test pacing` for [joint bandwidth and cancellation tests](tests/pacing.rs). The 1 Mbps test rate and 4 KiB remaining allowance are synthetic inputs. These simulations do not measure ISP usage or enable paid service.
+
+## Online account metering
+
+A local terminal or file role can opt in to [Metering V1](https://github.com/Digital-Network-7/DN7-Core/tree/b490690921df0f281dbf497d047885e68602767a8d055fadb4de848289702057/contracts/metering/v1). Enroll the matching roles in Server, set `"online_metering": true` in each private `admission.json` and append `--metering-dir <separate-directory>` to its launch command. The configuration and flag must agree. Simulation and online authorization cannot coexist. Keep these local-only profiles off public networks.
+
+The [dedicated directory](src/metering/policy.rs) contains exactly `metering.json`, `control-ca.der`, `control.der`, `instance.der` and `instance.key`. Use a private non-root directory and owner-only regular files. Pin the unique Server leaf, issue a separate client leaf with the sole common name `<instance UUID>.meter` and use a different key from every business credential. The matching operator configuration on Server approves accounts, individual rates and budget references. An isolated [example](tools/lab/metering_lab.py) provisions all three roles.
+
+| Local setting | Meaning |
+| --- | --- |
+| `control` | Dedicated 127.0.0.1 address with a separate unprivileged port. |
+| `relay_id`, `instance_id` | Exact enrolled business identities. |
+| `node_bps`, `node_burst_bytes` | Positive integer bit rate and decimal byte string for the node bucket. |
+| `forwarding_bytes`, `lifetime_ms` | Positive decimal string of logical permits for this boot and a positive integer lifetime. |
+
+The role establishes an independent TLS 1.3 connection before serving business traffic. It requires a matching account grant after authorization and before connecting to SSH. A directory listing has no file payload allowance. Time is bounded by both clocks. Renewals cannot reset bandwidth or restore spent bytes. A stop fences the affected allocation. Losing the metering connection retires the role without fallback. Re-enroll with a fresh identity before restarting it.
+
+The [controller](src/metering/driver.rs) submits cumulative per-task evidence at 15-second intervals and on completion. Replies must echo the committed data. An ambiguous final write stays reserved. Late proof may narrow the unknown portion before retirement. When all attached tasks finish, the role normally waits 500 ms for reuse and returns only a fully reconciled share. It observes a further 250 ms burst cooldown. A refused settlement fences that budget. During shutdown the meter allows up to ten additional seconds for outstanding evidence. The Server journal survives Relay loss. Recovery of unresolved holds requires separate reconciliation.
+
+Only logical application bytes enter personal usage. The provider's physical traffic, accounting latency and independent operator safety margin require separate inputs. The local forwarding counter does not estimate an ISP bill or authorize a production rollout.
 
 ## SFTP operations
 

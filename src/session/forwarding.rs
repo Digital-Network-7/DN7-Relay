@@ -233,7 +233,13 @@ impl Owner {
         let mut output_budget = FuturesUnordered::new();
         let mut remainder = Bytes::new();
         let books = self.books.clone();
-        let budget_end = books.expired();
+        let lease = self.usage.as_ref().and_then(Task::lease);
+        let budget_end = async {
+            tokio::select! {
+               _=books.expired()=>(),
+               _=crate::metering::revoked(lease.as_ref())=>(),
+            }
+        };
         tokio::pin!(budget_end);
         let mut to_ssh = FuturesUnordered::new();
         let mut to_web = FuturesUnordered::new();

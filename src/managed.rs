@@ -26,6 +26,12 @@ use std::{
 use tokio::net::UnixStream;
 mod files;
 mod limits;
+
+/// Safe CLI boundary for an enrolled metering role. No remote frames,
+/// filesystem details or account references are included.
+#[derive(Debug, thiserror::Error)]
+#[error("Relay stopped. The enrolled service or its metering authority is unavailable.")]
+pub struct MeteredServiceStopped;
 pub(crate) use files::FileNode;
 
 #[derive(Deserialize)]
@@ -37,6 +43,8 @@ struct Provision {
     bindings: Vec<Binding>,
     #[serde(default, deserialize_with = "crate::config::optional")]
     budget_simulation: Option<limits::Simulation>,
+    #[serde(default)]
+    online_metering: bool,
 }
 
 #[derive(Deserialize)]
@@ -105,9 +113,9 @@ fn protected_file(dir: &Path, name: &str, uid: u32) -> Result<()> {
 
 impl LocalNode {
     pub fn load(dir: &Path) -> Result<(Settings, Self)> {
-        Self::load_role(dir, false)
+        Self::load_role(dir, false, false)
     }
-    fn load_role(dir: &Path, files: bool) -> Result<(Settings, Self)> {
+    pub(crate) fn load_role(dir: &Path, files: bool, metered: bool) -> Result<(Settings, Self)> {
         let meta = dir.symlink_metadata()?;
         let uid = meta.uid();
         if !meta.is_dir()
@@ -155,6 +163,7 @@ impl LocalNode {
             "relay.json",
             "transfer.json",
             "routes.json",
+            "metering.json",
             "standby.key",
             "standby.der",
             "control.der",
@@ -166,6 +175,11 @@ impl LocalNode {
             }
         }
         let provision: Provision = crate::config::object(&fs::read(dir.join("admission.json"))?)?;
+        if provision.online_metering != metered
+            || (metered && provision.budget_simulation.is_some())
+        {
+            return Err("inconsistent authorization mode".into());
+        }
         if provision.relay_id != settings.relay_id
             || !uuid::Uuid::parse_str(&provision.instance_id).is_ok_and(|id| {
                 id.get_version_num() == 4 && id.to_string() == provision.instance_id
@@ -315,5 +329,26 @@ impl LocalNode {
                 stream,
             },
         })
+    }
+}
+
+/// Claim the identity only after checking the complete enrollment. A
+/// metered boot starts the business service inside the meter's lifetime.
+pub async fn run(directory: &Path, metering: Option<&Path>) -> Result<()> {
+    use crate::{metering::Config, runtime, ssh::Ssh, tls::Identity};
+    let (settings, node) = LocalNode::load_role(directory, false, metering.is_some())?;
+    let identity = Identity::load(directory)?;
+    let config = metering
+        .map(|path| Config::load(path, directory, &settings, node.instance()))
+        .transpose()?;
+    node.claim()?;
+    let original = node.books();
+    let start = |books| runtime::run(settings, identity, Ssh(node), books);
+    match config {
+        Some(meter) => meter
+            .run(start)
+            .await
+            .map_err(|_| MeteredServiceStopped.into()),
+        None => start(original).await,
     }
 }

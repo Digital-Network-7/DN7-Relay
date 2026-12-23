@@ -67,13 +67,15 @@ def spawn(stack, command, **options):
     return child
 
 
-def start_server(stack, server, data, port, policy=None, files=None):
+def start_server(stack, server, data, port, policy=None, files=None, meter=None):
     address = f"{LOCALHOST}:{port}"
     command = [server, "--data-dir", data, "--listen", address, "--origin", ORIGIN]
     if policy:
         command.extend(["--relay-dir", policy])
     if files:
         command.extend(["--transfer-dir", files.policy])
+    if meter:
+        command.extend(["--metering-dir", meter / "server"])
     child = spawn(stack, command, stdout=subprocess.PIPE)
     if not select.select([child.stdout], [], [], 10)[0] or (
             child.stdout.readline(256) != f"DN7 Server listening on {address}\n".encode()):
@@ -81,7 +83,7 @@ def start_server(stack, server, data, port, policy=None, files=None):
     return Browser(child, port)
 
 
-def configure_workspace(stack, server, work, source, port, credentials, file_bins=None):
+def configure_workspace(stack, server, work, source, port, credentials, file_bins=None, meter=None):
     data = work / "data"
     data.mkdir()
     api = start_server(stack, server, data, port)
@@ -138,7 +140,10 @@ def configure_workspace(stack, server, work, source, port, credentials, file_bin
         files = FileLab(stack, work, file_bins, source, client, policy, admission)
         account["transfer_origin"] = files.origin
     (client / "account.json").write_text(json.dumps(account))
-    return node, client, ids, start_server(stack, server, data, port, server_dir, files), files
+    if meter:
+        from metering_lab import enroll
+        enroll(file_bins, meter, user["id"], data, source, node, files.node)
+    return node, client, ids, start_server(stack, server, data, port, server_dir, files, meter), files
 
 
 def start_signer(stack, node, source):
@@ -213,7 +218,13 @@ def main():
     parser.add_argument("--paced", action="store_true", help="exercise disjoint local rate and burst shares")
     parser.add_argument("--long-run", action="store_true", help="verify real ticket expiry and renewal")
     parser.add_argument("--limit-check", action="store_true", help="test refusal without excess credit")
+    parser.add_argument("--metered", action="store_true", help="require live server accounting")
+    parser.add_argument("--meter-loss", action="store_true", help="end the test authority mid-upload")
     args = parser.parse_args()
+    if args.meter_loss and (not args.check or not args.metered or args.long_run):
+        parser.error("--meter-loss requires --check --files --metered without --long-run")
+    if args.metered and (not args.files or args.paced or args.limit_check):
+        parser.error("--metered requires --files and no simulated grants")
     if args.limit_check and (not args.check or not args.files or args.paced or args.long_run):
         parser.error("--limit-check requires --check --files without --paced or --long-run")
     if args.paced and not (args.check and args.files):
@@ -232,12 +243,14 @@ def main():
             prefix="dn7-integ-", dir=parent))).resolve()
         if any(c in str(work) for c in ('"', "\n", "\r", "%", "\\")):
             raise RuntimeError("unsupported test directory")
-        root, config, admin, ssh = configure(work, bindir, not args.check, files=args.files)
+        meter = work / "meter" if args.metered else None
+        root, config, admin, ssh = configure(work, bindir, not args.check, files=args.files,
+                                             metered=args.metered)
         port = int((root / "api.addr").read_text().split(":")[1]) if args.check else 18700
         credentials = dict(email=secrets.token_hex(8) + "@example.invalid",
                            password=secrets.token_urlsafe(24))
         node, client, ids, api, files = configure_workspace(
-            stack, args.server.resolve(), work, root, port, credentials, bindir if args.files else None)
+            stack, args.server.resolve(), work, root, port, credentials, bindir if args.files else None, meter)
         if args.paced:
             from pacing_lab import configure_pacing, verify_pacing
             configure_pacing(node, files)
@@ -245,17 +258,28 @@ def main():
             from pacing_lab import configure_limit, verify_limit
             configure_limit(node, files)
         log = stack.enter_context(tempfile.TemporaryFile(dir=work))
+        relays = {}
+
+        def relay(role, directory):
+            command = [bindir / "dn7-relay", "--local" if role == "terminal" else "--local-files", directory]
+            if meter:
+                command.extend(["--metering-dir", meter / role])
+                if args.check:
+                    from metering_lab import reject_drift
+                    reject_drift(command)
+            relays[role] = spawn(stack, command, stdout=subprocess.DEVNULL)
+            return relays[role]
+
         children = [
             api.process, start_signer(stack, node, root),
             spawn(stack, [sshd, "-De", "-f", config], stderr=log),
-            spawn(stack, [bindir / "dn7-relay", "--local", node], stdout=subprocess.DEVNULL),
+            relay("terminal", node),
         ]
         if files:
             children.append(start_signer(stack, files.node, files.secret_dir))
-            if args.check:
+            if args.check and not meter:
                 files.reject_drift(bindir)
-            children.append(spawn(stack, [bindir / "dn7-relay", "--local-files", files.node],
-                                  stdout=subprocess.DEVNULL))
+            children.append(relay("files", files.node))
         try:
             api.call("POST", "auth/login", 200, credentials)
             deadline = time.monotonic() + 12
@@ -268,7 +292,20 @@ def main():
                             and (files is None or files.ready(api, ids))):
                         break
                 time.sleep(0.05)
-            if args.limit_check:
+            if args.meter_loss:
+                from metering_lab import verify_loss
+
+                def recover():
+                    maintenance = start_server(stack, args.server.resolve(), work / "data", port)
+                    maintenance.call("POST", "auth/login", 200, credentials)
+                    return maintenance
+
+                verify_loss(api, ids, files, relays, recover)
+            elif args.check and meter:
+                from metering_lab import verify
+                verify(api, ids, lambda: exercise_terminal(api, ids, bindir, client, admin),
+                       admin, files, args.long_run)
+            elif args.limit_check:
                 verify_limit(api, ids, files)
             elif args.check:
                 started = time.monotonic()

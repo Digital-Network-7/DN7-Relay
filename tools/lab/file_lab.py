@@ -283,7 +283,7 @@ class FileLab:
                     raise RuntimeError(f"incorrect {direction} {key} file usage")
         print(f"Verified SFTP file bytes: {upload} up, {download} down")
 
-    def check_renewal(self, api, ids):
+    def check_renewal(self, api, ids, on_progress=None):
         # Outlast the 30 s ticket and 60 s initial lease with bounded progress.
         unused = self.issue(api, ids, "list", "")
         segment = bytes(range(256)) * 1024
@@ -302,6 +302,8 @@ class FileLab:
                 conn.send(segment)
                 if part != 6:
                     self.wait_for(api, grant, "streaming", part * len(segment))
+                    if on_progress is not None:
+                        on_progress(part, len(segment))
             final = self.response(conn, grant)
         if (self.wait_for(api, grant, "succeeded", total) != final
                 or (self.root / "renewed.dat").read_bytes() != segment * 6):

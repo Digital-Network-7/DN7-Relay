@@ -93,7 +93,7 @@ Omit `--check` to start a browser workspace on `https://localhost:5173` with the
 
 ## File workspace
 
-Build DN7 Server with file enrollment checks, for example [the compatible revision used in CI](https://github.com/Digital-Network-7/DN7-Server/tree/7864c6e79c909620d621303246a087d682eacd2ead7fad0fe95b6600d9557adc). The test also changes root, permissions, size, user and budget, one at a time. Each must fail before the Relay claims its boot identity. The following command adds an independently authenticated role with an HTTPS data endpoint, an isolated SSH signer and a single approved local OpenSSH account. Run on a trusted machine under an unprivileged account with `sftp-server` installed.
+Build DN7 Server with file enrollment checks, for example [the compatible revision used in CI](https://github.com/Digital-Network-7/DN7-Server/tree/86a4d841a5a4580578829d585f06b93e94b36a994763c1a16688093400d9eeda). The test also changes root, permissions, size, user and budget, one at a time. Each must fail before the Relay claims its boot identity. The following command adds an independently authenticated role with an HTTPS data endpoint, an isolated SSH signer and a single approved local OpenSSH account. Run on a trusted machine under an unprivileged account with `sftp-server` installed.
 
 ```sh
 python3 -B tools/lab/integrated.py --check --files --server ../DN7-Server/target/debug/dn7-server
@@ -119,3 +119,21 @@ python3 -B tools/lab/integrated.py --check --files --limit-check --server ../DN7
 [This fixture](pacing_lab.py) assigns two disjoint rate and burst shares from one synthetic 30 Mbps allowance. The terminal uses 1 Mbps and 4 high-speed bytes. Files use 29 Mbps and 4,096 high-speed bytes. The deliberately small reduced rates and bursts exercise splitting inside a single terminal command and a file block. The run checks both high-speed totals, node permits, actual successful writes in both directions and an elapsed time bound. Add `--long-run` to cross the initial lease. All rates, durations and allowances here are test inputs.
 
 Each role receives an optional `budget_simulation` object inside its private `admission.json`. It carries a monotonic boot lifetime, period, node rate, byte burst, forwarding permits and one share for each approved budget reference. The role refuses duplicate or unbound shares, invalid rates, malformed objects and explicit nulls before claiming its identity. Without the field, the isolated workspace uses observation mode. Keep this local test setup separate from live authorization and provider billing.
+
+## Two roles sharing one Server allowance
+
+Build the [pinned Server](https://github.com/Digital-Network-7/DN7-Server/tree/86a4d841a5a4580578829d585f06b93e94b36a994763c1a16688093400d9eeda) and use its local debug binary. Only the lab processes trust the temporary certificates. All automated checks select loopback ports dynamically.
+
+```sh
+cargo build --workspace --bins --frozen
+server=../DN7-Server/target/debug/dn7-server
+python3 -B tools/lab/integrated.py --check --files --metered --server "$server"
+python3 -B tools/lab/integrated.py --check --files --metered --long-run --server "$server"
+python3 -B tools/lab/integrated.py --check --files --metered --meter-loss --server "$server"
+```
+
+[The fixture](metering_lab.py) configures an account with a deliberately tiny 4,100 B monthly limit and a reduced rate. The terminal can reserve 4 B and the file role 4,096 B. Its two rate shares sum to 10 Mbps at high speed and 8 Mbps in the reduced mode. These values exercise edge conditions. They do not define a commercial offer.
+
+The first run checks missing or altered authorization, directory listing without traffic, a paused upload with a concurrent PTY, subsequent downloads, concurrent creates, cancellation and exact agreement between both Relay processes and the account API. The long check also verifies intermediate account snapshots and crosses the initial lease. The last check kills only its own temporary Server child while the transfer is blocked, verifies that both enrolled roles exit, then opens the same temporary database in maintenance mode to verify the original hold survives. A partial upload cannot be published, billed on assumption or deleted after loss of authority.
+
+To exercise WebApp, use `--files --metered` without `--check` in the existing private browser workflow. It additionally reserves loopback port 18447. Never run an automated test against an existing personal profile.

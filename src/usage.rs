@@ -6,7 +6,10 @@ use std::{
 };
 use uuid::Uuid;
 
+mod evidence;
 pub mod pacing;
+use crate::metering::{Client, Lease};
+pub(crate) use evidence::Evidence;
 use pacing::{Access, Traffic};
 const MAX_WRITE: usize = 64 * 1024;
 const MAX_TASKS: usize = 256;
@@ -59,7 +62,7 @@ pub enum Error {
     #[error("accounting unavailable")]
     Unavailable,
 }
-type Result<T> = std::result::Result<T, Error>;
+pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 impl Counts {
     fn max_possible(&self) -> u64 {
@@ -143,6 +146,7 @@ impl Ledger {
                 id,
                 generation,
                 access: None,
+                evidence: None,
             },
             stopped: false,
         })
@@ -155,6 +159,7 @@ struct Writer {
     id: Uuid,
     generation: Arc<()>,
     access: Option<Access>,
+    evidence: Option<Evidence>,
 }
 impl Writer {
     fn live(&self, state: &State) -> bool {
@@ -171,6 +176,12 @@ pub struct Task {
 }
 
 impl Task {
+    pub(crate) fn observe(&mut self, evidence: Evidence) {
+        self.writer.evidence = Some(evidence);
+    }
+    pub(crate) fn lease(&self) -> Option<Lease> {
+        self.writer.evidence.as_ref().map(|e| e.lease.clone())
+    }
     pub fn stop(&mut self) {
         if !self.stopped {
             self.stopped = true;
@@ -179,6 +190,9 @@ impl Task {
             }
             if let Some(access) = &self.writer.access {
                 access.cancel(&self.writer)
+            }
+            if let Some(evidence) = &self.writer.evidence {
+                evidence.finish()
             }
         }
     }
@@ -190,6 +204,9 @@ impl Task {
         }
         if let Some(access) = &self.writer.access {
             access.check_payload()?;
+        }
+        if let Some(evidence) = &self.writer.evidence {
+            evidence.lease.check()?;
         }
         Ok(())
     }
@@ -220,7 +237,11 @@ impl Task {
                 return Err(Error::Capacity);
             }
             match &writer.access {
-                Some(access) => access.acquire(&writer, direction, traffic, bytes).await,
+                Some(access) => tokio::select! {
+                    biased;
+                    _=crate::metering::revoked(writer.evidence.as_ref().map(|e|&e.lease))=>Err(Error::Capacity),
+                    grant=access.acquire(&writer,direction,traffic,bytes)=>grant,
+                },
                 None => writer.reserve(direction, bytes, false),
             }
         }
@@ -257,6 +278,9 @@ impl Writer {
             direction,
             sequence: state.next,
         };
+        if let Some(evidence) = &self.evidence {
+            evidence.reserve(direction, len, high)?;
+        }
         state.next = next;
         state.pending.insert(slot);
         state.totals.bytes(direction).pending += len;
@@ -271,6 +295,7 @@ impl Writer {
                 len,
                 high,
                 progress: Mutex::new(Progress::Reserved),
+                evidence: self.evidence.clone(),
             })),
         })
     }
@@ -298,6 +323,7 @@ struct Record {
     len: u64,
     high: bool,
     progress: Mutex<Progress>,
+    evidence: Option<Evidence>,
 }
 
 /// This capability can only reconcile its original write. It cannot reopen
@@ -341,8 +367,14 @@ impl Receipt {
         };
         let mut state = record.ledger.lock()?;
         let id = record.id;
-        if previous.is_none() && !state.pending.remove(&(id.task, id.direction)) {
+        if previous.is_none() && !state.pending.contains(&(id.task, id.direction)) {
             return Err(Error::State);
+        }
+        if let Some(evidence) = &record.evidence {
+            evidence.apply(id.direction, record.len, record.high, previous, proof)?;
+        }
+        if previous.is_none() {
+            state.pending.remove(&(id.task, id.direction));
         }
         state
             .totals
@@ -381,6 +413,9 @@ impl Reservation {
         {
             return Err(Error::State);
         }
+        if let Some(evidence) = &record.evidence {
+            evidence.lease.check()?;
+        }
         *progress = Progress::Started;
         Ok(self.receipt.clone())
     }
@@ -418,8 +453,14 @@ impl Drop for Reservation {
 #[derive(Clone)]
 pub struct LocalBooks {
     instance: Uuid,
-    accounts: Arc<Mutex<HashMap<String, Ledger>>>,
+    accounts: Arc<Mutex<Accounts>>,
+    pub(crate) online: Option<Client>,
     pacer: Option<pacing::Pacer>,
+}
+#[derive(Default)]
+struct Accounts {
+    current: HashMap<String, Ledger>,
+    retired: Totals,
 }
 impl LocalBooks {
     pub fn new(instance: Uuid) -> Result<Self> {
@@ -430,11 +471,16 @@ impl LocalBooks {
             instance,
             accounts: Arc::default(),
             pacer: None,
+            online: None,
         })
     }
 
     pub fn begin(&self, reference: &str, task: Uuid) -> Result<Task> {
-        let mut accounts = self.accounts.lock().map_err(|_| Error::Unavailable)?;
+        if self.online.is_some() {
+            return Err(Error::State);
+        }
+        let mut registry = self.accounts.lock().map_err(|_| Error::Unavailable)?;
+        let accounts = &mut registry.current;
         if !accounts.contains_key(reference) {
             if self.pacer.is_some()
                 || accounts.len() >= 1024
@@ -465,21 +511,9 @@ impl LocalBooks {
 
     pub fn totals(&self) -> Result<Totals> {
         let accounts = self.accounts.lock().map_err(|_| Error::Unavailable)?;
-        let mut total = Totals::default();
-        for ledger in accounts.values() {
-            let counts = ledger.totals()?;
-            for (dst, v) in [
-                (&mut total.upload, &counts.upload),
-                (&mut total.download, &counts.download),
-                (&mut total.high_speed, &counts.high_speed),
-            ] {
-                dst.confirmed = dst
-                    .confirmed
-                    .checked_add(v.confirmed)
-                    .ok_or(Error::Capacity)?;
-                dst.pending = dst.pending.checked_add(v.pending).ok_or(Error::Capacity)?;
-                dst.unknown = dst.unknown.checked_add(v.unknown).ok_or(Error::Capacity)?;
-            }
+        let mut total = accounts.retired;
+        for ledger in accounts.current.values() {
+            total = total.plus(ledger.totals()?)?;
         }
         Ok(total)
     }

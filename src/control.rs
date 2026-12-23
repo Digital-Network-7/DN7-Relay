@@ -183,7 +183,7 @@ fn dispatch(
     Ok(())
 }
 
-async fn drive<S: AsyncRead + AsyncWrite + Unpin, R: Role>(
+pub(crate) async fn drive<S: AsyncRead + AsyncWrite + Unpin, R: Role>(
     sock: ws::Socket<S>,
     links: &watch::Sender<Option<Link<R>>>,
 ) -> Result<()> {
@@ -215,7 +215,14 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin, R: Role>(
         }
     };
     let write = async {
-        let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
+        let period = Duration::from_secs(10);
+        // The metering endpoint requires a typed open as its first frame.
+        let first = if R::PATH == dn7_protocol::metering::v1::CONTROL_PATH {
+            Instant::now() + period
+        } else {
+            Instant::now()
+        };
+        let mut heartbeat = tokio::time::interval_at(first, period);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let outbound = tokio::select! {

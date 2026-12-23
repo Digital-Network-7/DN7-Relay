@@ -93,7 +93,7 @@ python3 -B tools/lab/integrated.py --check --server ../DN7-Server/target/debug/d
 
 ## 文件工作台
 
-需要支持文件预配核验的 DN7 Server，[CI 指定的兼容版本](https://github.com/Digital-Network-7/DN7-Server/tree/7864c6e79c909620d621303246a087d682eacd2ead7fad0fe95b6600d9557adc)已实现该接口。测试会依次修改文件根、操作集合、字节上限、用户名和预算引用，核对 Relay 在领取启动身份前拒绝错误配置。以下命令额外启动独立认证的文件角色，配置专用 HTTPS 入口、隔离的 SSH 签名器和一项本地 OpenSSH 审批。请在可信机器上使用非特权账户，提前安装 `sftp-server`。
+需要支持文件预配核验的 DN7 Server，[CI 指定的兼容版本](https://github.com/Digital-Network-7/DN7-Server/tree/86a4d841a5a4580578829d585f06b93e94b36a994763c1a16688093400d9eeda)已实现该接口。测试会依次修改文件根、操作集合、字节上限、用户名和预算引用，核对 Relay 在领取启动身份前拒绝错误配置。以下命令额外启动独立认证的文件角色，配置专用 HTTPS 入口、隔离的 SSH 签名器和一项本地 OpenSSH 审批。请在可信机器上使用非特权账户，提前安装 `sftp-server`。
 
 ```sh
 python3 -B tools/lab/integrated.py --check --files --server ../DN7-Server/target/debug/dn7-server
@@ -119,3 +119,21 @@ python3 -B tools/lab/integrated.py --check --files --limit-check --server ../DN7
 [测试程序](pacing_lab.py)把一份合计 30 Mbps 的模拟许可拆为两份独立的速率和突发份额。终端分配 1 Mbps 和 4 字节高速量，文件分配 29 Mbps 和 4,096 字节高速量。测试中特意降低超额速率和突发值，使单条终端输入和单个文件块都需要分段写入。用量核对包括两份高速计数、节点剩余许可、双向实际写入量与总耗时下界。加上 `--long-run` 可跨过首个租期。这里的速率、时长与额度仅用于测试。
 
 在每个角色私有的 `admission.json` 中可以添加 `budget_simulation` 对象，包含单调时钟计时的本次有效时长、账期、节点速率、突发字节数、转发许可和各已授权预算引用对应的份额。重复、无对应绑定、非法速率、非对象配置与显式空值都在领取启动身份前被拒。省略此字段时，隔离工作台只观测用量。真实在线授权与供应商账单仍需独立验证。
+
+## 两个角色共享同一账户额度
+
+先编译[指定的 Server 版本](https://github.com/Digital-Network-7/DN7-Server/tree/86a4d841a5a4580578829d585f06b93e94b36a994763c1a16688093400d9eeda)，使用其本机调试程序。临时证书仅由本次联调进程信任。自动检查使用动态回环端口。
+
+```sh
+cargo build --workspace --bins --frozen
+server=../DN7-Server/target/debug/dn7-server
+python3 -B tools/lab/integrated.py --check --files --metered --server "$server"
+python3 -B tools/lab/integrated.py --check --files --metered --long-run --server "$server"
+python3 -B tools/lab/integrated.py --check --files --metered --meter-loss --server "$server"
+```
+
+[联调程序](metering_lab.py)有意设置极小的合成月度额度 4,100 字节与超额限速。终端最多预留 4 字节，文件角色最多预留 4,096 字节。两份速率高速合计 10 Mbps，降速后合计 8 Mbps。这些参数只用于覆盖边界，不定义实际套餐。
+
+第一组检查配置遗漏、预配差异、列目录不扣量、上传暂停时并行 PTY、后续下载、并发创建、取消，以及两个角色计数与账户接口的逐字节一致性。长测还核对传输中的两次账户快照，并跨过初始租约。最后一组只中断本次测试启动的临时 Server 子进程，验证两个计量角色停止后，在同一临时数据库以维护模式重启仍保留预留。传输未完成时不能擅自发布文件、假定字节已经送达或在撤权后删除文件。
+
+若需联调 WebApp，可在前述隔离浏览器流程加入 `--files --metered`，省略 `--check`。额外占用回环端口 18447。请勿对个人浏览器配置运行自动测试。

@@ -123,8 +123,8 @@ impl Bound<'_> {
 }
 
 impl FileNode {
-    pub(crate) fn load(dir: &Path) -> Result<(Settings, Self)> {
-        let (settings, node) = LocalNode::load_role(dir, true)?;
+    pub(crate) fn load(dir: &Path, metered: bool) -> Result<(Settings, Self)> {
+        let (settings, node) = LocalNode::load_role(dir, true, metered)?;
         let roots: Roots = crate::config::object(&fs::read(dir.join("files.json"))?)?;
         if roots.bindings.len() != node.entries.len() {
             return Err("missing file scope".into());

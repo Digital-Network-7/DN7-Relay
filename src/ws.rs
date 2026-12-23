@@ -164,6 +164,7 @@ pub(crate) async fn control<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
         CONTROL_PATH
             | dn7_protocol::transfer::v1::CONTROL_PATH
             | dn7_protocol::route::v1::CONTROL_PATH
+            | dn7_protocol::metering::v1::CONTROL_PATH
     ) {
         return Err(Rejected);
     }

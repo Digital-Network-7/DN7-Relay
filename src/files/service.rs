@@ -21,11 +21,25 @@ use tokio::{
 };
 
 pub async fn run(directory: &Path) -> crate::Result<()> {
-    let (settings, policy) = FileNode::load(directory)?;
+    run_authorized(directory, None).await
+}
+pub async fn run_authorized(directory: &Path, metering: Option<&Path>) -> crate::Result<()> {
+    use crate::metering::Config;
+    let (settings, policy) = FileNode::load(directory, metering.is_some())?;
     let identity = Identity::load(directory)?;
+    let config = metering
+        .map(|path| Config::load(path, directory, &settings, policy.node.instance()))
+        .transpose()?;
     policy.node.claim()?;
-    let books = policy.node.books();
-    runtime::run_service(settings, identity, policy, books).await
+    let original = policy.node.books();
+    let start = |books| runtime::run_service(settings, identity, policy, books);
+    match config {
+        Some(meter) => meter
+            .run(start)
+            .await
+            .map_err(|_| crate::managed::MeteredServiceStopped.into()),
+        None => start(original).await,
+    }
 }
 
 impl Service for FileNode {
@@ -95,51 +109,80 @@ async fn transfer(
     if operation == Operation::Upload && length != Some(log.grant.max_bytes.get()) {
         return Err(Fault::Denied);
     }
-    let mut task = ctx.policy.books.begin(
-        &log.grant.budget_ref,
-        *log.grant.transfer_id.value().as_uuid(),
-    )?;
-    if operation == Operation::Upload && log.grant.max_bytes.get() != 0 {
+    log.record(Phase::Streaming).await?;
+    use dn7_protocol::metering::v1::Kind;
+    let task = match operation {
+        Operation::List => None,
+        op => Some(
+            ctx.policy
+                .books
+                .authorize(
+                    &log.grant.budget_ref,
+                    *log.grant.transfer_id.value().as_uuid(),
+                    if op == Operation::Download {
+                        Kind::Download
+                    } else {
+                        Kind::Upload
+                    },
+                )
+                .await?,
+        ),
+    };
+    if let Some(task) = &task
+        && operation == Operation::Upload
+        && log.grant.max_bytes.get() != 0
+    {
         task.check_payload()?;
     }
-    log.record(Phase::Streaming).await?;
-    // Re-enter the owner's select loop after each authority transition.
-    yield_now().await;
-    let setup = async {
-        let connection = bound.connect().await.map_err(|_| Fault::Failed)?;
+    let lease = task.as_ref().and_then(Task::lease);
+    let work = async {
+        // Re-enter the owner's select loop after each authority transition.
         yield_now().await;
-        let stream = connection.sftp().await.map_err(|_| Fault::Failed)?;
-        let files = FileSession::new(stream, bound.root, log.grant.clone()).await?;
-        Ok::<_, Fault>((connection, files))
-    };
-    let (_connection, files) = timeout_at(deadline, setup)
-        .await
-        .map_err(|_| Fault::Failed)??;
-    yield_now().await;
-    if Instant::now() >= deadline {
-        return Err(Fault::Failed);
-    }
-    match operation {
-        Operation::List => {
-            let listing = timeout(Duration::from_secs(30), files.list())
-                .await
-                .map_err(|_| Fault::Failed)??;
-            let data = wire::encode(&listing).map_err(|_| Fault::Failed)?;
+        let setup = async {
+            let connection = bound.connect().await.map_err(|_| Fault::Failed)?;
             yield_now().await;
-            web.json(log.grant.transfer_id, &data).await?;
-            log.record(Phase::Succeeded).await?;
+            let stream = connection.sftp().await.map_err(|_| Fault::Failed)?;
+            let files = FileSession::new(stream, bound.root, log.grant.clone()).await?;
+            Ok::<_, Fault>((connection, files))
+        };
+        let (_connection, files) = timeout_at(deadline, setup)
+            .await
+            .map_err(|_| Fault::Failed)??;
+        yield_now().await;
+        if Instant::now() >= deadline {
+            return Err(Fault::Failed);
         }
-        Operation::Download => download(files, web, log, &mut task).await?,
-        Operation::Upload => upload(files, web, log, &mut task).await?,
+        match operation {
+            Operation::List => {
+                let listing = timeout(Duration::from_secs(30), files.list())
+                    .await
+                    .map_err(|_| Fault::Failed)??;
+                let data = wire::encode(&listing).map_err(|_| Fault::Failed)?;
+                yield_now().await;
+                web.json(log.grant.transfer_id, &data).await?;
+                log.record(Phase::Succeeded).await?;
+            }
+            Operation::Download => {
+                download(files, web, log, task.as_ref().ok_or(Fault::Unavailable)?).await?
+            }
+            Operation::Upload => {
+                upload(files, web, log, task.as_ref().ok_or(Fault::Unavailable)?).await?
+            }
+        }
+        Ok(())
+    };
+    tokio::select! {
+        biased;
+        _=crate::metering::revoked(lease.as_ref())=>Err(Fault::Unavailable),
+        result=work=>result
     }
-    Ok(())
 }
 
 async fn download(
     files: FileSession,
     web: &mut Exchange<Transport>,
     log: &mut Progress,
-    task: &mut Task,
+    task: &Task,
 ) -> Outcome<()> {
     let mut file = files.download().await?;
     let size = file.size();
@@ -194,7 +237,7 @@ async fn stage(
     file: &mut Upload,
     web: &mut Exchange<Transport>,
     log: &mut Progress,
-    task: &mut Task,
+    task: &Task,
 ) -> Outcome<()> {
     let total = log.grant.max_bytes.get();
     while log.confirmed < total {
@@ -229,7 +272,7 @@ async fn upload(
     files: FileSession,
     web: &mut Exchange<Transport>,
     log: &mut Progress,
-    task: &mut Task,
+    task: &Task,
 ) -> Outcome<()> {
     // A lost OPEN can leave a private staging entry, even before the first write.
     let mut file = files.upload_tracked(&mut log.cleanup).await?;

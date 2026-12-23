@@ -116,6 +116,41 @@ pub fn init_for_origin(dir: &Path, ports: [u16; 4], web: bool) -> Result<()> {
     write_new(dir, "node.json", &serde_json::to_vec_pretty(&settings)?)
 }
 
+/// Provision three single-purpose directories. A private CA signs
+/// only these three short-lived identities. Its key is never written.
+pub fn metering(root: &Path, instances: [Uuid; 2]) -> Result<()> {
+    if instances[0] == instances[1] || instances.iter().any(|id| id.get_version_num() != 4) {
+        return Err("two independent instances required".into());
+    }
+    let make = |dir: &Path| DirBuilder::new().mode(0o700).create(dir);
+    make(root)?;
+    let server = root.join("server");
+    make(&server)?;
+    let authority = ca(&server, "control-ca")?;
+    issue(&server, &authority, "control", None)?;
+    for (role, id) in ["terminal", "files"].into_iter().zip(instances) {
+        let dir = root.join(role);
+        make(&dir)?;
+        write_new(&dir, "control-ca.der", authority.der())?;
+        write_new(
+            &dir,
+            "control.der",
+            &std::fs::read(server.join("control.der"))?,
+        )?;
+        let mut profile = params(&format!("{id}.meter"), vec![])?;
+        profile.key_usages.push(KeyUsagePurpose::DigitalSignature);
+        profile
+            .extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ClientAuth);
+        let key = KeyPair::generate()?;
+        let cert = profile.signed_by(&key, &authority)?;
+        write_new(&dir, "instance.key", &key.serialize_der())?;
+        write_new(&dir, "instance.der", cert.der())?;
+        write_new(&server, &format!("{id}.der"), cert.der())?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -7,7 +7,7 @@ mod http;
 mod service;
 pub mod sftp;
 #[cfg(unix)]
-pub use service::run;
+pub use service::{run, run_authorized};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fault {

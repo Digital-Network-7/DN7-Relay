@@ -1,5 +1,7 @@
 //! Dedicated trust stores for the browser endpoint and the control plane.
 use crate::Result;
+#[cfg(unix)]
+pub(crate) mod directory;
 pub(crate) mod validity;
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,

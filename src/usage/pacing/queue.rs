@@ -86,6 +86,14 @@ impl Engine {
             bid.signal.notify_one()
         }
     }
+    pub(super) fn remove(&mut self, allocation: Uuid) -> Result<()> {
+        if self.queue.iter().any(|bid| bid.account == allocation)
+            || self.accounts.remove(&allocation).is_none()
+        {
+            return Err(Error::State);
+        }
+        Ok(())
+    }
     pub(super) fn check_payload(&self, allocation: Uuid) -> Result<()> {
         let account = self.accounts.get(&allocation).ok_or(Error::State)?;
         if self.remaining == 0

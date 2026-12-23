@@ -165,7 +165,12 @@ impl Owner {
                 Err(_) => return Err(RelayUnavailable),
             }
         }
-        if !self.books.permits_active()
+        if self
+            .usage
+            .as_ref()
+            .and_then(Task::lease)
+            .is_some_and(|l| l.check().is_err())
+            || !self.books.permits_active()
             || self.drain.expired()
             || (self.drain.is_draining()
                 && self.machine.state() != dn7_protocol::v1::session::RelayState::Forwarding)
@@ -191,12 +196,14 @@ impl Owner {
         op: impl Future<Output = Outcome<T>>,
     ) -> Outcome<T> {
         tokio::pin!(op);
+        let usage = self.usage.as_ref().and_then(Task::lease);
         loop {
             self.check()?;
             tokio::select! {
                 biased;
                 _ = self.drain.started() => return Err(RelayUnavailable),
                 _ = self.books.expired() => return Err(RelayUnavailable),
+                _ = crate::metering::revoked(usage.as_ref())=>return Err(RelayUnavailable),
                 _ = self.channel.closed() => return Err(RelayUnavailable),
                 item = self.events.recv() => {
                     if self.revoke(item.map_err(|_| RelayUnavailable)?) {
@@ -256,11 +263,19 @@ impl Owner {
             .confirm_connecting(&ack, &mut g.lease, start.elapsed())
             .map_err(|_| AuthInvalidGrant)?;
         let data = g.data.clone();
-        self.usage = Some(
-            self.books
-                .begin(&data.budget_ref, *self.id.as_uuid())
-                .map_err(|_| RelayUnavailable)?,
-        );
+        let books = self.books.clone();
+        let session = *self.id.as_uuid();
+        let permission = async {
+            books
+                .authorize(
+                    &data.budget_ref,
+                    session,
+                    dn7_protocol::metering::v1::Kind::Terminal,
+                )
+                .await
+                .map_err(|_| RelayUnavailable)
+        };
+        self.usage = Some(self.wait(reader, permission).await?);
         let connection = self.wait(reader, target.connect(&data)).await?;
         let g = self.grant.as_mut().ok_or(AuthInvalidGrant)?;
         self.machine

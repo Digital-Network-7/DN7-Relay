@@ -83,12 +83,14 @@ def launch(stack, argv, stderr=None):
     return child
 
 
-def ports(web, files=False):
+def ports(web, files=False, metered=False):
     with ExitStack() as stack:
         result = []
         selected = [17443, 19090, 18443, 19443, 0]
         if files:
             selected += [17445, 19091, 18445]
+        if metered:
+            selected += [18447]
         for port in (selected if web else [0] * len(selected)):
             listener = stack.enter_context(socket.socket())
             if port:
@@ -102,9 +104,9 @@ def ports(web, files=False):
         return result
 
 
-def configure(work, bindir, web, files=False):
+def configure(work, bindir, web, files=False, metered=False):
     root = work / "lab"
-    terminal, admin, control, api, ssh, *extra = ports(web, files)
+    terminal, admin, control, api, ssh, *extra = ports(web, files, metered)
     run([bindir / "lab-init", *(["--web"] if web else []), root])
     cfg = json.loads((root / "node.json").read_text())
     cfg.update(terminal=f"127.0.0.1:{terminal}", admin=f"127.0.0.1:{admin}",
@@ -113,6 +115,8 @@ def configure(work, bindir, web, files=False):
         cfg["web_origin"] = f"https://127.0.0.1:{api}"
     (root / "node.json").write_text(json.dumps(cfg))
     (root / "api.addr").write_text(f"127.0.0.1:{api}")
+    if metered:
+        (root / "meter.addr").write_text(f"127.0.0.1:{extra.pop()}")
 
     user = pwd.getpwuid(os.getuid()).pw_name
     if not user or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-." for c in user):

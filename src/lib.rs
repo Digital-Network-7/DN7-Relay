@@ -15,6 +15,7 @@ pub mod ssh;
 pub mod managed;
 
 pub mod files;
+mod metering;
 pub mod usage;
 
 #[cfg(unix)]

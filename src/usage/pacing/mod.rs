@@ -197,7 +197,11 @@ impl LocalBooks {
         }
         Ok(Self {
             instance,
-            accounts: Arc::new(Mutex::new(accounts)),
+            accounts: Arc::new(Mutex::new(super::Accounts {
+                current: accounts,
+                retired: Default::default(),
+            })),
+            online: None,
             pacer: Some(Pacer {
                 gate: Gate::new(node.expires),
                 inner: Arc::new(Mutex::new(engine)),
@@ -235,5 +239,67 @@ impl LocalBooks {
             Some(pacer) => pacer.gate.closed().await,
             None => std::future::pending().await,
         }
+    }
+}
+
+/// One node bucket survives the replacement and return of individual
+/// account grants. Only the metering owner is allowed to bind new shares.
+impl LocalBooks {
+    pub(crate) fn managed(instance: Uuid, node: Node) -> Result<Self> {
+        let now = Instant::now();
+        if node.expires <= now || node.forwarding_bytes == 0 {
+            return Err(Error::Capacity);
+        }
+        let mut out = Self::new(instance)?;
+        out.pacer = Some(Pacer {
+            gate: Gate::new(node.expires),
+            inner: Arc::new(Mutex::new(Engine::new(node, now))),
+        });
+        Ok(out)
+    }
+    pub(crate) fn bind(&self, reference: &str, share: Share) -> Result<Ledger> {
+        let mut registry = self.accounts.lock().map_err(|_| Error::Unavailable)?;
+        let pacer = self.pacer.as_ref().ok_or(Error::State)?;
+        pacer.gate.check()?;
+        if registry.current.len() >= 1024
+            || registry.current.contains_key(reference)
+            || self.online.is_some()
+            || !(1..=3).contains(&share.priority)
+            || share.overage.is_some_and(|r| r.bps() > share.rate.bps())
+        {
+            return Err(Error::State);
+        }
+        let scope = Scope {
+            instance: self.instance,
+            allocation: share.allocation,
+            period: share.period,
+        };
+        let ledger = Ledger::new(scope, share.high_bytes)?;
+        pacer.inner.lock().map_err(|_| Error::Unavailable)?.add(
+            share,
+            ledger.clone(),
+            Instant::now(),
+        )?;
+        registry.current.insert(reference.into(), ledger.clone());
+        Ok(ledger)
+    }
+    pub(crate) fn retire(&self, reference: &str, expected: Uuid) -> Result<()> {
+        let mut registry = self.accounts.lock().map_err(|_| Error::Unavailable)?;
+        let pacer = self.pacer.as_ref().ok_or(Error::State)?;
+        let mut engine = pacer.inner.lock().map_err(|_| Error::Unavailable)?;
+        let ledger = registry.current.get(reference).ok_or(Error::State)?.clone();
+        let state = ledger.lock()?;
+        if self.online.is_some()
+            || !state.active.is_empty()
+            || !state.pending.is_empty()
+            || state.scope.allocation != expected
+        {
+            return Err(Error::State);
+        }
+        let total = registry.retired.plus(state.totals)?;
+        engine.remove(expected)?;
+        registry.current.remove(reference);
+        registry.retired = total;
+        Ok(())
     }
 }

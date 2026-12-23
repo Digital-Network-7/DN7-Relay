@@ -13,36 +13,20 @@ use dn7_protocol::{
     types::RelayId,
 };
 use rustls::{
-    RootCertStore,
     client::{WebPkiServerVerifier, danger::ServerCertVerifier},
     crypto::aws_lc_rs::default_provider,
-    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime},
+    pki_types::{CertificateDer, UnixTime},
     server::WebPkiClientVerifier,
 };
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
-    fs,
-    io::Read,
     net::{Ipv4Addr, SocketAddr},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     sync::Arc,
 };
 
-// Pinning and WebPKI authentication are mandatory. The client label is an
-// additional provisioning check, so swapping two valid files fails at boot.
-fn check_label(leaf: &CertificateDer<'_>, expected: &str) -> Result<()> {
-    let (_, certificate) = x509_parser::parse_x509_certificate(leaf)?;
-    let mut names = certificate.subject().iter_common_name();
-    if names.next().and_then(|name| name.as_str().ok()) != Some(expected) || names.next().is_some()
-    {
-        return Err("unexpected standby client label".into());
-    }
-    Ok(())
-}
-
-const MAX_FILE: u64 = 256 * 1024;
+use crate::tls::directory::{Directory, check_label};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -61,78 +45,6 @@ struct Config {
 struct Pin {
     peer_id: PeerId,
     certificate: String,
-}
-
-struct Directory<'a> {
-    path: &'a Path,
-    owner: u32,
-    names: HashSet<String>,
-    public_keys: HashSet<Vec<u8>>,
-}
-impl<'a> Directory<'a> {
-    fn open(path: &'a Path) -> Result<Self> {
-        let meta = path.symlink_metadata()?;
-        let owner = nix::unistd::geteuid().as_raw();
-        if !meta.is_dir() || owner == 0 || meta.uid() != owner || meta.mode() & 0o077 != 0 {
-            return Err("private standby directory required".into());
-        }
-        Ok(Self {
-            path,
-            owner,
-            names: HashSet::new(),
-            public_keys: HashSet::new(),
-        })
-    }
-    fn bytes(&mut self, name: &str) -> Result<Vec<u8>> {
-        if !self.names.insert(name.into()) || name.contains('/') || name.starts_with('.') {
-            return Err("unexpected role material".into());
-        }
-        let reader = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(self.path.join(name))?;
-        let meta = reader.metadata()?;
-        if !meta.is_file()
-            || meta.uid() != self.owner
-            || meta.nlink() != 1
-            || meta.mode() & 0o077 != 0
-            || !(1..=MAX_FILE).contains(&meta.len())
-        {
-            return Err("invalid standby role material".into());
-        }
-        let mut data = Vec::new();
-        reader.take(MAX_FILE + 1).read_to_end(&mut data)?;
-        if data.len() as u64 != meta.len() {
-            return Err("changed standby material".into());
-        }
-        Ok(data)
-    }
-    fn cert(&mut self, name: &str, role: Role) -> Result<(CertificateDer<'static>, Window)> {
-        let bytes = self.bytes(name)?;
-        let (window, key) = Window::read(&bytes, role)?;
-        if !self.public_keys.insert(key) {
-            return Err("role key reuse".into());
-        }
-        Ok((CertificateDer::from(bytes), window))
-    }
-    fn store(&mut self, name: &str) -> Result<(RootCertStore, Window)> {
-        let (cert, window) = self.cert(name, Role::Root)?;
-        let mut ca = RootCertStore::empty();
-        ca.add(cert)?;
-        Ok((ca, window))
-    }
-    fn key(&mut self, name: &str) -> Result<PrivateKeyDer<'static>> {
-        Ok(PrivatePkcs8KeyDer::from(self.bytes(name)?).into())
-    }
-    fn check(self) -> Result<()> {
-        for item in fs::read_dir(self.path)? {
-            let name = item?.file_name();
-            if !name.to_str().is_some_and(|s| self.names.contains(s)) {
-                return Err("mixed or already claimed role".into());
-            }
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Copy)]
