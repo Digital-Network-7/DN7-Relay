@@ -26,9 +26,10 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
-const CREATE: &[u8] = include_bytes!(
-    "../../../../.deps/DN7-Core-transfer-v1/contracts/v1/fixtures/valid/request/create.json"
-);
+const CREATE: &[u8] = include_bytes!(concat!(
+    env!("DN7_CORE"),
+    "/contracts/v1/fixtures/valid/request/create.json"
+));
 
 async fn dial(tls: &TlsConnector, addr: SocketAddr) -> Result<TlsStream<TcpStream>> {
     let tcp = TcpStream::connect(addr).await?;

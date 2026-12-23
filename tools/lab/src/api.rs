@@ -218,9 +218,10 @@ mod tests {
     const ROOT: &str = "/api/v1/sessions";
     const STATUS: &str = "/api/v1/sessions/status";
     const REPLACE: &str = "/api/v1/sessions/replace";
-    const PROFILE: &[u8] = include_bytes!(
-        "../../../.deps/DN7-Core-transfer-v1/contracts/v1/fixtures/valid/request/create.json"
-    );
+    const PROFILE: &[u8] = include_bytes!(concat!(
+        env!("DN7_CORE"),
+        "/contracts/v1/fixtures/valid/request/create.json"
+    ));
 
     struct Lab {
         api: Router,

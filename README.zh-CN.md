@@ -21,7 +21,7 @@ sh scripts/core.sh prepare
 cargo fetch --locked
 ```
 
-[core.lock](core.lock) 固定终端基线 [DN7 Core v0.1.0-rc.1](https://github.com/Digital-Network-7/DN7-Core/tree/v0.1.0-rc.1) 和新增[文件协议 V1 的提交](https://github.com/Digital-Network-7/DN7-Core/tree/8e3e55a805c25f5607e606692f6f72ce0112d12fd937243abadb8a05227219d1)。`prepare` 核对标注标签、完整 SHA-256 提交号和 main 历史，确认终端协议和公共类型保持不变。只在 `.deps/DN7-Core-transfer-v1` 不存在时创建检出，保留原有依赖。Cargo 通过本地路径引用 Core，单靠 [Cargo.lock](Cargo.lock) 无法核验这份代码的提交号。
+[core.lock](core.lock) 固定终端基线 [DN7 Core v0.1.0-rc.1](https://github.com/Digital-Network-7/DN7-Core/tree/v0.1.0-rc.1) 和新增[文件协议 V1 的提交](https://github.com/Digital-Network-7/DN7-Core/tree/70b8294ea89e2c4a35fc8a59418c45137d1853a23de4388cb607bcbdf5c533e9)。`prepare` 核对标注标签、完整 SHA-256 提交号和 main 历史，确认终端协议和公共类型保持不变。只在 `.deps/DN7-Core-70b8294ea89e` 不存在时创建检出，保留原有依赖。Cargo 使用带版本号的本地路径，两个包的编译期样例也使用同一个已验证目录。单靠 [Cargo.lock](Cargo.lock) 无法核验这份代码的提交号。
 
 工具链与依赖缓存完成后，可离线执行以下检查。多进程测试需要有权限监听和连接本机回环端口。
 
@@ -82,7 +82,7 @@ cargo test --frozen -p dn7-relay-lab --test processes
 
 [文件服务](src/files/service.rs)核对目标、来源、路径、方法、独立票据和上传的确切长度。每次请求单独建立 HTTPS 连接，拒绝账号 Cookie、范围请求、压缩和分块编码的请求体。只接受配置指定的浏览器来源。文件名、目录名及内容均不进入请求网址。共用的监听程序沿用 `terminal` 配置项和证书文件名，在文件角色中用于独立 HTTPS 入口。
 
-私有的 `files.json` 和 `admission.json` 内的设备一一对应，额外限定身份版本、获准的绝对起始目录、根引用、允许的操作及文件内容字节上限。[本地预配示例](tools/lab/file_lab.py)同次生成配套的 Server 和 Relay 配置。终端角色拒绝包含文件策略的目录。Relay 在 SSH 登录前先确认初始传输状态，逐次核对进度回执，得到完整长度的提交意图确认后才能发布。租约过期、控制连接断开、撤销授权或丢失进度确认均会阻止后续文件读写。提交意图生效后丢失响应可能导致结果待确认。
+私有的 `files.json` 和 `admission.json` 内的设备一一对应，额外限定身份版本、获准的绝对起始目录、根引用、允许的操作及文件内容字节上限。[本地预配示例](tools/lab/file_lab.py)同次生成配套的 Server 和 Relay 配置。[预配一致性校验](https://github.com/Digital-Network-7/DN7-Core/blob/70b8294ea89e2c4a35fc8a59418c45137d1853a23de4388cb607bcbdf5c533e9/contracts/transfer/v1/README.zh-CN.md#本地文件预配)绑定获批端点、账户预算、SSH 参数、本地根目录、公钥和操作，两端独立核对同一引用。校验值用于识别意外差异，预配程序和文件仍需可信。终端角色拒绝包含文件策略的目录。Relay 在 SSH 登录前先确认初始传输状态，逐次核对进度回执，得到完整长度的提交意图确认后才能发布。租约过期、控制连接断开、撤销授权或丢失进度确认均会阻止后续文件读写。提交意图生效后丢失响应可能导致结果待确认。
 
 文件角色在独立的本机指标入口提供 `dn7_file_slots_used` 和分方向的载荷计数。上传按 SFTP 成功确认的写入量计数，下载按成功写入客户端传输层的字节计数。目标文件已存在时，内容可能已经传输但未能发布。关闭终端保留独立授权的文件任务。[文件联调](tools/lab/README.zh-CN.md#文件工作台)覆盖这些场景。本地模式的计数按进程独立维护，跨角色份额与持久计费仍需另行验证。
 

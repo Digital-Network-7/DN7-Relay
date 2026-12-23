@@ -10,13 +10,13 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/scripts"
 cp scripts/core.sh "$work/scripts/"
-cp core.lock "$work/"
+cp core.lock Cargo.toml "$work/"
 cd "$work"
 
 repo=$(sed -n 's/^repository=//p' core.lock)
 tag=$(sed -n 's/^tag=//p' core.lock)
 ref=refs/tags/$tag
-core=.deps/DN7-Core-transfer-v1
+core=$(sed -n 's@^dn7-protocol = { path = "\(\.deps/DN7-Core-[a-f0-9]*\)/crates/dn7-protocol" }$@\1@p' Cargo.toml)
 base=$(sed -n 's/^commit=//p' core.lock)
 transfer=$(sed -n 's/^transfer_commit=//p' core.lock)
 git init --quiet --bare --object-format=sha256 mirror
@@ -40,6 +40,10 @@ mv "$core" untouched
 sh scripts/core.sh prepare
 sh scripts/core.sh prepare
 sh scripts/core.sh check
+[ "$(sh scripts/core.sh path)" = "$(cd "$core" && pwd -P)" ]
+sed 's@\.deps/DN7-Core-@../changed/@g' "$source_dir/Cargo.toml" > Cargo.toml
+reject check 'versioned Core workspace'
+cp "$source_dir/Cargo.toml" .
 mv core.lock missing
 reject check core.lock
 for change in 's/protocol=V1/protocol=V2/' 's/DN7-Core.git/other.git/' 's/tag=.*/tag=main/' 's/commit=.*/commit=deadbeef/'; do

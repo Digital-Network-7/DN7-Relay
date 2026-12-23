@@ -239,11 +239,11 @@ def main():
             spawn(stack, [bindir / "dn7-relay", "--local", node], stdout=subprocess.DEVNULL),
         ]
         if files:
-            children.extend([
-                start_signer(stack, files.node, files.secret_dir),
-                spawn(stack, [bindir / "dn7-relay", "--local-files", files.node],
-                      stdout=subprocess.DEVNULL),
-            ])
+            children.append(start_signer(stack, files.node, files.secret_dir))
+            if args.check:
+                files.reject_drift(bindir)
+            children.append(spawn(stack, [bindir / "dn7-relay", "--local-files", files.node],
+                                  stdout=subprocess.DEVNULL))
         try:
             api.call("POST", "auth/login", 200, credentials)
             deadline = time.monotonic() + 12

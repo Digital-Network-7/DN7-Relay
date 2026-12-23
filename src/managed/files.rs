@@ -5,7 +5,10 @@ use super::{
 };
 use crate::ssh::{self, Authenticated};
 use dn7_protocol::{
-    transfer::v1::{Grant, Operation},
+    transfer::{
+        enrollment::Binding as Enrollment,
+        v1::{Grant, Operation},
+    },
     types::ByteCount,
 };
 
@@ -44,6 +47,35 @@ impl Scope {
                 .iter()
                 .enumerate()
                 .all(|(i, op)| !self.operations[..i].contains(op))
+    }
+    fn enrolled(&self, settings: &Settings, instance: &str, entry: &Entry) -> bool {
+        let b = &entry.binding;
+        if !valid_token(&b.budget_ref) {
+            return false;
+        }
+        let approval = Enrollment {
+            relay_id: settings.relay_id,
+            instance_id: instance,
+            data: settings.terminal,
+            control: settings.control,
+            origin: &settings.web_origin,
+            device_id: b.device_id,
+            device_version: b.device_version,
+            identity_id: b.identity_id,
+            identity_version: self.identity_version,
+            host: "127.0.0.1",
+            port: b.port.get(),
+            username: &b.username,
+            kind: "private_key",
+            algorithm: "ssh-ed25519",
+            fingerprint: &b.fingerprint,
+            budget_ref: &b.budget_ref,
+            operations: &self.operations,
+            max_bytes: self.max_bytes,
+        };
+        approval
+            .reference(&self.root, &b.public_key)
+            .is_ok_and(|s| s == self.root_ref)
     }
     fn permits(&self, grant: &Grant, entry: &Entry) -> bool {
         let b = &entry.binding;
@@ -96,13 +128,14 @@ impl FileNode {
         if roots.bindings.len() != node.entries.len() {
             return Err("missing file scope".into());
         }
+        let instance = node.instance.to_string();
         let mut scopes = HashMap::new();
         for scope in roots.bindings {
             if !scope.valid()
                 || node
                     .entries
                     .get(&scope.device_id)
-                    .is_none_or(|e| !valid_token(&e.binding.budget_ref))
+                    .is_none_or(|e| !scope.enrolled(&settings, &instance, e))
                 || scopes.insert(scope.device_id, scope).is_some()
             {
                 return Err("invalid file scope".into());
@@ -135,9 +168,18 @@ mod tests {
     use serde_json::json;
     use uuid::Uuid;
     fn example() -> (Grant, Entry, Scope) {
-        let Body::Granted(g)=wire::decode_control(Direction::Down,include_bytes!(
-            "../../.deps/DN7-Core-transfer-v1/contracts/transfer/v1/fixtures/valid/down.granted.json"
-        )).unwrap().body else {panic!("expected grant")};
+        let Body::Granted(g) = wire::decode_control(
+            Direction::Down,
+            include_bytes!(concat!(
+                env!("DN7_CORE"),
+                "/contracts/transfer/v1/fixtures/valid/down.granted.json"
+            )),
+        )
+        .unwrap()
+        .body
+        else {
+            panic!("expected grant")
+        };
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let entry=Entry{
             public:Arc::new(key.public_key().clone()),

@@ -33,9 +33,10 @@ impl Node {
         DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let socket = UnixListener::bind(dir.join("signer.sock")).unwrap();
         fs::set_permissions(dir.join("signer.sock"), Permissions::from_mode(0o600)).unwrap();
-        let mut accepted: Value = serde_json::from_slice(include_bytes!(
-            "../.deps/DN7-Core-transfer-v1/contracts/v1/fixtures/valid/downstream/accepted.json"
-        ))
+        let mut accepted: Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("DN7_CORE"),
+            "/contracts/v1/fixtures/valid/downstream/accepted.json"
+        )))
         .unwrap();
         let body = &mut accepted["payload"];
         body["target"]["host"] = json!("127.0.0.1");

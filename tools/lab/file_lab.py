@@ -2,10 +2,13 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.client import HTTPSConnection, HTTPConnection
+import base64
+import hashlib
 import json
 from pathlib import Path
 import shutil
 import ssl
+import subprocess
 import tempfile
 import time
 import uuid
@@ -34,6 +37,29 @@ def prepare_target(work, source, extra):
     return ("import os\n"
             "if os.environ.get('SSH_ORIGINAL_COMMAND') == 'internal-sftp':\n"
             f"    os.execv({server!r}, {args!r})\n")
+
+
+def binding_ref(reg, cfg, binding, scope, root, public_key):
+    """Reproduce Core's static file enrollment reference from one trusted snapshot."""
+    def digest(fields):
+        raw = json.dumps(fields, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        return base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).rstrip(b"=").decode("ascii")
+    local = digest(["dn7.file.local.v1", root, public_key])
+    names = {"list": 1, "download": 2, "upload": 4}
+    operations = scope["operations"]
+    if not operations or len(set(operations)) != len(operations):
+        raise RuntimeError("ambiguous file policy")
+    mask = sum(names[op] for op in operations)
+    common = digest([
+        "dn7.file.binding.v1",
+        [reg["relay_id"], reg["instance_id"], cfg["terminal"], cfg["control"], cfg["web_origin"]],
+        [binding["device_id"], str(binding["device_version"]), binding["identity_id"],
+         str(binding["identity_version"])],
+        [binding["host"], str(binding["port"]), binding["username"], binding["kind"],
+         binding["algorithm"], binding["fingerprint"]],
+        [binding["budget_ref"], mask, scope["max_bytes"]], local,
+    ])
+    return f"f1.{local}.{common}"
 
 
 class FileLab:
@@ -71,12 +97,37 @@ class FileLab:
         (self.node / "node.json").write_text(json.dumps(node))
         (self.node / "admission.json").write_text(json.dumps(dict(**reg, bindings=admission["bindings"])))
         binding, = policy["bindings"]
-        scope = dict(root_ref="home", operations=["list", "download", "upload"], max_bytes=str(LIMIT))
+        scope = dict(operations=["list", "download", "upload"], max_bytes=str(LIMIT))
+        public_key = admission["bindings"][0]["public_key"]
+        scope["root_ref"] = binding_ref(reg, node, binding, scope, str(self.root), public_key)
         authority = dict(**reg, control=ctrl, data=address, bindings=[dict(**binding, **scope)])
         roots = dict(bindings=[dict(**scope, root=str(self.root), device_id=binding["device_id"],
                                     identity_version=binding["identity_version"])])
         (self.node / "files.json").write_text(json.dumps(roots))
         (self.policy / "transfer.json").write_text(json.dumps(authority))
+
+    def reject_drift(self, bindir):
+        """A changed local policy must fail before claiming a boot or asking Server."""
+        for filename, field, replacement in (
+                ("files.json", "root", str(self.root / "Notes")),
+                ("files.json", "operations", ["list"]),
+                ("files.json", "max_bytes", str(LIMIT - 1)),
+                ("admission.json", "username", "wrong-user"),
+                ("admission.json", "budget_ref", "another-budget")):
+            config = self.node / filename
+            original = config.read_bytes()
+            changed = json.loads(original)
+            changed["bindings"][0][field] = replacement
+            try:
+                config.write_text(json.dumps(changed))
+                result = subprocess.run([bindir / "dn7-relay", "--local-files", self.node],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, timeout=5)
+                if result.returncode != 1 or (self.node / "instance.claimed").exists():
+                    raise RuntimeError("unapproved file setting accepted")
+            finally:
+                config.write_bytes(original)
+        print("Verified independently altered file enrollment is refused before boot", flush=True)
 
     def ready(self, api, ids):
         with closing(HTTPConnection(LOOPBACK, self.admin, timeout=1)) as http:

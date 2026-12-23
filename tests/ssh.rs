@@ -142,9 +142,10 @@ async fn case(pin: Pin, password: bool, valid: bool) {
     } else {
         Identity::Key(Arc::new(if valid { user_key } else { key() }))
     };
-    let ServerMessage::Accepted(msg) = control::decode_server(include_bytes!(
-        "../.deps/DN7-Core-transfer-v1/contracts/v1/fixtures/valid/downstream/accepted.json"
-    ))
+    let ServerMessage::Accepted(msg) = control::decode_server(include_bytes!(concat!(
+        env!("DN7_CORE"),
+        "/contracts/v1/fixtures/valid/downstream/accepted.json"
+    )))
     .unwrap() else {
         unreachable!()
     };

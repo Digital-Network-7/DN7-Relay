@@ -9,15 +9,18 @@ fail() {
 }
 
 case "$*" in
-    prepare|check) ;;
-    *) echo "usage: sh scripts/core.sh prepare|check" >&2; exit 2 ;;
+    prepare|check|path) ;;
+    *) echo "usage: sh scripts/core.sh prepare|check|path" >&2; exit 2 ;;
 esac
 
 # The lock is data. Accept exactly these six fields, with full SHA-256 IDs.
 repo=https://github.com/Digital-Network-7/DN7-Core.git
 tag=v0.1.0-rc.1
 ref=refs/tags/$tag
-core=.deps/DN7-Core-transfer-v1
+# Use Cargo's actual workspace dependency so handlers and fixtures cannot
+# silently read a different checkout. Never evaluate manifest contents.
+core=$(sed -n 's@^dn7-protocol = { path = "\(\.deps/DN7-Core-[a-f0-9]*\)/crates/dn7-protocol" }$@\1@p' Cargo.toml)
+[ "${#core}" -eq 27 ] || fail "expected a single versioned Core workspace dependency"
 [ -f core.lock ] && [ ! -L core.lock ] || fail "missing or invalid core.lock"
 base=$(sed -n 's/^commit=//p' core.lock)
 commit=$(sed -n 's/^transfer_commit=//p' core.lock)
@@ -46,6 +49,8 @@ check_tag() {
         fail "terminal V1 or shared type definitions diverge from baseline"
     git -C "$1" cat-file -e "$commit:crates/dn7-protocol/src/transfer/v1/mod.rs" ||
         fail "missing Transfer V1"
+    git -C "$1" cat-file -e "$commit:crates/dn7-protocol/src/transfer/enrollment.rs" ||
+        fail "missing file enrollment"
 }
 
 check_tree() (
@@ -76,7 +81,7 @@ if [ "$1" = prepare ]; then
         mkdir -p .deps
         work=$(mktemp -d .deps/.prepare.XXXXXXXX)
         trap 'rm -rf "$work"' EXIT
-        candidate=$work/DN7-Core-transfer-v1
+        candidate=$work/${core##*/}
         git init --quiet --object-format=sha256 "$candidate"
         git -C "$candidate" remote add origin "$repo"
         git -C "$candidate" fetch --quiet --no-tags origin "$ref:$ref" refs/heads/main:refs/remotes/origin/main
@@ -89,4 +94,8 @@ if [ "$1" = prepare ]; then
     fi
 fi
 check_tree "$core"
+if [ "$1" = path ]; then
+    (cd "$core" && pwd -P)
+    exit 0
+fi
 printf 'Core %s terminal baseline and Transfer V1 verified at %s\n' "$tag" "$commit"

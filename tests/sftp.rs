@@ -44,7 +44,18 @@ impl Fixture {
         }
     }
     fn grant(&self, op: Operation, path: &str, size: u64) -> Grant {
-        let Body::Granted(mut g)=wire::decode_control(Direction::Down,include_bytes!("../.deps/DN7-Core-transfer-v1/contracts/transfer/v1/fixtures/valid/down.granted.json")).unwrap().body else{panic!("grant expected")};
+        let Body::Granted(mut g) = wire::decode_control(
+            Direction::Down,
+            include_bytes!(concat!(
+                env!("DN7_CORE"),
+                "/contracts/transfer/v1/fixtures/valid/down.granted.json"
+            )),
+        )
+        .unwrap()
+        .body
+        else {
+            panic!("grant expected")
+        };
         g.transfer_id = Uuid::new_v4().to_string().parse().unwrap();
         g.lease_id = Uuid::new_v4().to_string().parse().unwrap();
         g.operation = op;

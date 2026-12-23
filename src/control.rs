@@ -270,13 +270,15 @@ mod tests {
             tx,
             events: broadcast::channel(1).0,
         };
-        let request = control::decode_relay(include_bytes!(
-            "../.deps/DN7-Core-transfer-v1/contracts/v1/fixtures/valid/upstream/redeem.json"
-        ))
+        let request = control::decode_relay(include_bytes!(concat!(
+            env!("DN7_CORE"),
+            "/contracts/v1/fixtures/valid/upstream/redeem.json"
+        )))
         .unwrap();
-        let response = control::decode_server(include_bytes!(
-            "../.deps/DN7-Core-transfer-v1/contracts/v1/fixtures/valid/downstream/accepted.json"
-        ))
+        let response = control::decode_server(include_bytes!(concat!(
+            env!("DN7_CORE"),
+            "/contracts/v1/fixtures/valid/downstream/accepted.json"
+        )))
         .unwrap();
         let op = channel.request(request);
         tokio::pin!(op);
@@ -293,9 +295,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn old_channel_reply_at_23s_cannot_renew_at_20s_for_another_60s() {
         use dn7_protocol::v1::lease::{LeaseError, RelayLease};
-        let Down::Renewed(response) = control::decode_server(include_bytes!(
-            "../.deps/DN7-Core-transfer-v1/contracts/v1/fixtures/valid/downstream/renewed.json"
-        ))
+        let Down::Renewed(response) = control::decode_server(include_bytes!(concat!(
+            env!("DN7_CORE"),
+            "/contracts/v1/fixtures/valid/downstream/renewed.json"
+        )))
         .unwrap() else {
             panic!("expected renewal")
         };
@@ -347,9 +350,10 @@ mod tests {
             tx,
             events: broadcast::channel(1).0,
         };
-        let msg = control::decode_relay(include_bytes!(
-            "../.deps/DN7-Core-transfer-v1/contracts/v1/fixtures/valid/upstream/redeem.json"
-        ))
+        let msg = control::decode_relay(include_bytes!(concat!(
+            env!("DN7_CORE"),
+            "/contracts/v1/fixtures/valid/upstream/redeem.json"
+        )))
         .unwrap();
         let request = channel.request(msg);
         tokio::pin!(request);
@@ -358,9 +362,10 @@ mod tests {
             _ = &mut request => panic!("early completion"),
             op = rx.recv() => op.unwrap()
         };
-        let wire = include_str!(
-            "../.deps/DN7-Core-transfer-v1/contracts/v1/fixtures/valid/downstream/error.json"
-        )
+        let wire = include_str!(concat!(
+            env!("DN7_CORE"),
+            "/contracts/v1/fixtures/valid/downstream/error.json"
+        ))
         .replace("auth.invalid_grant", "future.new_denial")
         .replace("true", "false");
         let response = control::decode_server(wire.as_bytes()).unwrap();
@@ -400,12 +405,14 @@ mod tests {
             rx.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        let revoked = include_str!(
-            "../.deps/DN7-Core-transfer-v1/contracts/v1/fixtures/valid/downstream/revoked.json"
-        );
-        let fatal = include_str!(
-            "../.deps/DN7-Core-transfer-v1/contracts/v1/fixtures/valid/downstream/error.json"
-        );
+        let revoked = include_str!(concat!(
+            env!("DN7_CORE"),
+            "/contracts/v1/fixtures/valid/downstream/revoked.json"
+        ));
+        let fatal = include_str!(concat!(
+            env!("DN7_CORE"),
+            "/contracts/v1/fixtures/valid/downstream/error.json"
+        ));
         timeout(Duration::from_millis(100), async {
             peer.send(Message::text(revoked)).await.unwrap();
             let event = events.recv().await.unwrap();

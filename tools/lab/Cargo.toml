@@ -1,5 +1,6 @@
 [package]
 name = "dn7-relay-lab"
+build = "../../build.rs"
 description = "Loopback-only authorization service and simulated target for DN7 Relay"
 version.workspace = true
 edition.workspace = true

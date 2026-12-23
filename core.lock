@@ -2,5 +2,5 @@ repository=https://github.com/Digital-Network-7/DN7-Core.git
 tag=v0.1.0-rc.1
 commit=646b66636c5830730f5f8c85bf37d4353b3d3d95e4492fb0bf526b93d5f6f147
 protocol=V1
-transfer_commit=8e3e55a805c25f5607e606692f6f72ce0112d12fd937243abadb8a05227219d1
+transfer_commit=70b8294ea89e2c4a35fc8a59418c45137d1853a23de4388cb607bcbdf5c533e9
 transfer_protocol=V1

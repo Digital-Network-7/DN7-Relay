@@ -47,3 +47,10 @@ admission.json
 signer.sock
 relay.json
 account.json
+
+files.json
+transfer.json
+route.json
+standby.json
+routes.json
+*.sock

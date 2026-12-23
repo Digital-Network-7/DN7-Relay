@@ -8,15 +8,33 @@ use wire::Renewed;
 
 type Peer = WebSocketStream<DuplexStream>;
 fn grant() -> Grant {
-    let Body::Granted(g)=wire::decode_control(Direction::Down,include_bytes!(
-        "../../../.deps/DN7-Core-transfer-v1/contracts/transfer/v1/fixtures/valid/down.granted.json"
-    )).unwrap().body else{panic!("grant expected")};
+    let Body::Granted(g) = wire::decode_control(
+        Direction::Down,
+        include_bytes!(concat!(
+            env!("DN7_CORE"),
+            "/contracts/transfer/v1/fixtures/valid/down.granted.json"
+        )),
+    )
+    .unwrap()
+    .body
+    else {
+        panic!("grant expected")
+    };
     g
 }
 fn request() -> Redeem {
-    let Body::Redeem(r)=wire::decode_control(Direction::Up,include_bytes!(
-        "../../../.deps/DN7-Core-transfer-v1/contracts/transfer/v1/fixtures/valid/up.redeem.json"
-    )).unwrap().body else{panic!("redeem expected")};
+    let Body::Redeem(r) = wire::decode_control(
+        Direction::Up,
+        include_bytes!(concat!(
+            env!("DN7_CORE"),
+            "/contracts/transfer/v1/fixtures/valid/up.redeem.json"
+        )),
+    )
+    .unwrap()
+    .body
+    else {
+        panic!("redeem expected")
+    };
     r
 }
 async fn recv(peer: &mut Peer) -> Message {

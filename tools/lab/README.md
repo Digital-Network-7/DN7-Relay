@@ -93,7 +93,7 @@ Omit `--check` to start a browser workspace on `https://localhost:5173` with the
 
 ## File workspace
 
-Use a build of DN7 Server with `--transfer-dir` support. The following command adds an independently authenticated role with an HTTPS data endpoint, an isolated SSH signer and a single approved local OpenSSH account. Run on a trusted machine under an unprivileged account with `sftp-server` installed.
+Build DN7 Server with file enrollment checks, for example [the compatible revision used in CI](https://github.com/Digital-Network-7/DN7-Server/tree/7864c6e79c909620d621303246a087d682eacd2ead7fad0fe95b6600d9557adc). The test also changes root, permissions, size, user and budget, one at a time. Each must fail before the Relay claims its boot identity. The following command adds an independently authenticated role with an HTTPS data endpoint, an isolated SSH signer and a single approved local OpenSSH account. Run on a trusted machine under an unprivileged account with `sftp-server` installed.
 
 ```sh
 python3 -B tools/lab/integrated.py --check --files --server ../DN7-Server/target/debug/dn7-server

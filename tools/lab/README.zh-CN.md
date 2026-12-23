@@ -93,7 +93,7 @@ python3 -B tools/lab/integrated.py --check --server ../DN7-Server/target/debug/d
 
 ## 文件工作台
 
-需要支持 `--transfer-dir` 的 DN7 Server。以下命令额外启动独立认证的文件角色，配置专用 HTTPS 入口、隔离的 SSH 签名器和一项本地 OpenSSH 审批。请在可信机器上使用非特权账户，提前安装 `sftp-server`。
+需要支持文件预配核验的 DN7 Server，[CI 指定的兼容版本](https://github.com/Digital-Network-7/DN7-Server/tree/7864c6e79c909620d621303246a087d682eacd2ead7fad0fe95b6600d9557adc)已实现该接口。测试会依次修改文件根、操作集合、字节上限、用户名和预算引用，核对 Relay 在领取启动身份前拒绝错误配置。以下命令额外启动独立认证的文件角色，配置专用 HTTPS 入口、隔离的 SSH 签名器和一项本地 OpenSSH 审批。请在可信机器上使用非特权账户，提前安装 `sftp-server`。
 
 ```sh
 python3 -B tools/lab/integrated.py --check --files --server ../DN7-Server/target/debug/dn7-server
