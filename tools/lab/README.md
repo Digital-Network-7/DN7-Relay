@@ -4,6 +4,20 @@
 
 This test package exercises the Core V1 authorization flow on `127.0.0.1`. The [target adapter](src/sim.rs) only counts operations. No SSH server or browser is required.
 
+## Verify a real SSH terminal
+
+Use an unprivileged local account with Python 3.9+, `ssh-keygen` and `sshd`. From the repository root, run the following after preparing Core and Cargo dependencies.
+
+```sh
+sh scripts/core.sh check
+cargo build --frozen -p dn7-relay-lab --bins --target-dir target
+python3 tools/lab/openssh.py --check
+```
+
+The [launcher](openssh.py) selects free loopback ports, generates temporary Ed25519 host and test keys, pins the host key and starts a separate OpenSSH process. It does not change the system SSH configuration. Only a fixed program can run in this PTY. Forwarding, user startup hooks and password authentication are disabled for the test daemon. The test checks `stty size` at 43 × 137 and 27 × 91, split UTF-8, ANSI, Ctrl+C and exit status 7. The [authentication tests](../../tests/ssh.rs) cover both login methods with an independent in-process SSH server.
+
+For browser development, `python3 tools/lab/openssh.py --web` uses the default ports below, requires the exact Origin `https://localhost:5173` and prints a temporary directory path for the local development proxy. Keep the API token on that proxy. Trust test certificates only in a disposable browser session. Stop with Ctrl+C. The restricted program accepts `help`, `stty size`, `unicode`, `wait`, `output` and `exit`. Its test keys and services are removed at shutdown.
+
 ## Run once
 
 After preparing Core and Cargo dependencies, run this block from the **repository root** with `curl` installed. The shell waits for readiness, runs the client, then stops both services and removes the private directory.

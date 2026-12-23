@@ -244,6 +244,11 @@ impl Lab {
         })
     }
 
+    pub fn with_ssh(self, fixture: crate::openssh::Fixture) -> Result<Self> {
+        self.issuer.lock().map_err(|_| "issuer lock")?.openssh = Some(fixture);
+        Ok(self)
+    }
+
     pub async fn run(self) -> Result<()> {
         let control = TcpListener::bind(self.control).await?;
         let api = TcpListener::bind(self.api).await?;

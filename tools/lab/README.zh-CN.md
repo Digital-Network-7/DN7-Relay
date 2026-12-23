@@ -4,6 +4,20 @@
 
 测试包在 `127.0.0.1` 上验证 Core V1 授权流程。[模拟目标](src/sim.rs) 只记录操作次数，无需 SSH 服务器或浏览器。
 
+## 验证真实 SSH 终端
+
+以非特权本机账户运行，需安装 Python 3.9 以上、`ssh-keygen` 及 `sshd`。准备 Core 和 Cargo 依赖后，在仓库根目录执行以下命令。
+
+```sh
+sh scripts/core.sh check
+cargo build --frozen -p dn7-relay-lab --bins --target-dir target
+python3 tools/lab/openssh.py --check
+```
+
+[启动脚本](openssh.py)选用可用的回环端口，生成临时 Ed25519 主机密钥和测试密钥，预先固定主机指纹，启动独立的 OpenSSH 进程。系统 SSH 配置保持不变。这个 PTY 仅能运行固定的测试程序，禁用转发、用户启动钩子和密码登录。测试核对 `stty size` 先后为 43 × 137 和 27 × 91，并验证拆分的 UTF-8、ANSI、Ctrl+C 与退出码 7。两种登录方式由[独立进程内 SSH 测试](../../tests/ssh.rs)覆盖。
+
+与浏览器联调时执行 `python3 tools/lab/openssh.py --web`。该模式使用下文默认端口，Origin 必须为 `https://localhost:5173`，输出的临时目录供本地开发代理使用。API 令牌保留在代理端，仅在临时浏览器会话中信任测试证书。受限程序支持 `help`、`stty size`、`unicode`、`wait`、`output` 和 `exit`。在启动脚本所在终端按 Ctrl+C 停止服务并清理测试密钥。
+
 ## 运行一次
 
 准备好 Core 和 Cargo 依赖并安装 `curl` 后，在**仓库根目录**执行下方整段命令。脚本等待中继就绪后运行客户端，结束时停止两个服务并清理私有目录。

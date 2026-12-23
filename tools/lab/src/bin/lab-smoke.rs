@@ -8,7 +8,7 @@ use std::{
 };
 
 use dn7_protocol::{
-    types::{RequestId, TerminalSize},
+    types::{ByteCount, RequestId, TerminalSize},
     v1::{
         Correlated, MAX_JSON_BYTES, OUTPUT_WINDOW_BYTES, Reason,
         http::decode_issued,
@@ -77,7 +77,99 @@ async fn event(socket: &mut ws::Socket<TlsStream<TcpStream>>) -> Result<RelayMes
     }
 }
 
-async fn run(dir: &Path) -> Result<()> {
+type TerminalSocket = ws::Socket<TlsStream<TcpStream>>;
+
+async fn output_until(
+    socket: &mut TerminalSocket,
+    received: &mut u64,
+    expected: &[u8],
+) -> Result<()> {
+    let mut collected = Vec::new();
+    while collected.len() < 32 * 1024 {
+        let data = match socket.next().await {
+            Some(Ok(Message::Binary(data))) => data,
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            _ => return Err("terminal stream interrupted".into()),
+        };
+        terminal::validate_chunk(&data)?;
+        collected.extend_from_slice(&data);
+        *received += data.len() as u64;
+        send(
+            socket,
+            ClientMessage::Ack(terminal::Ack {
+                consumed_bytes: ByteCount::new(*received),
+            }),
+        )
+        .await?;
+        if collected
+            .windows(expected.len())
+            .any(|chunk| chunk == expected)
+        {
+            return Ok(());
+        }
+    }
+    Err("missing terminal output".into())
+}
+
+async fn send(socket: &mut TerminalSocket, msg: ClientMessage) -> Result<()> {
+    let text = String::from_utf8(terminal::encode_client(&msg)?)?;
+    socket.send(Message::text(text)).await?;
+    Ok(())
+}
+
+async fn check_pty(socket: &mut TerminalSocket) -> Result<()> {
+    let mut bytes = 0;
+    output_until(socket, &mut bytes, b"43 137").await?;
+    send(
+        socket,
+        ClientMessage::Resize(TerminalSize::try_new(91, 27)?),
+    )
+    .await?;
+    socket
+        .send(Message::binary(b"stty size\r".as_slice()))
+        .await?;
+    output_until(socket, &mut bytes, b"27 91").await?;
+    socket
+        .send(Message::binary(b"unicode\r".as_slice()))
+        .await?;
+    output_until(socket, &mut bytes, "\x1b[32m第七网络\x1b[0m".as_bytes()).await?;
+    socket.send(Message::binary(b"wait\r".as_slice())).await?;
+    output_until(socket, &mut bytes, b"Interrupt me").await?;
+    socket.send(Message::binary(vec![3])).await?;
+    timeout(
+        Duration::from_secs(4),
+        output_until(socket, &mut bytes, b"SIGINT"),
+    )
+    .await??;
+
+    socket.send(Message::binary(b"exit\r".as_slice())).await?;
+    loop {
+        match socket.next().await {
+            Some(Ok(Message::Binary(data))) => {
+                terminal::validate_chunk(&data)?;
+            }
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            Some(Ok(Message::Text(text))) => {
+                let reply = terminal::decode_relay(text.as_bytes())?;
+                if matches!(
+                    reply,
+                    RelayMessage::Closed(terminal::Closed {
+                        reason: Reason::Exit,
+                        exit_code: Some(7)
+                    })
+                ) {
+                    break;
+                }
+
+                return Err("missing process status".into());
+            }
+            _ => return Err("terminal exited without status".into()),
+        }
+    }
+    Ok(())
+}
+
+async fn run(dir: &Path, pty: bool) -> Result<()> {
     let cfg = Settings::read(dir)?;
     let addr: SocketAddr = fs::read_to_string(dir.join("api.addr"))?.parse()?;
     let endpoints = [cfg.terminal, cfg.admin, cfg.control];
@@ -134,6 +226,9 @@ async fn run(dir: &Path) -> Result<()> {
         return Err("incorrect ready response".into());
     }
 
+    if pty {
+        return check_pty(&mut socket).await;
+    }
     let delete = Request::delete(format!("/api/v1/sessions/{session_id}"));
     api(&tls, addr, &auth, delete, b"", StatusCode::NO_CONTENT).await?;
     match event(&mut socket).await? {
@@ -147,15 +242,23 @@ async fn run(dir: &Path) -> Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    let mut args = env::args_os().skip(1);
-    let (Some(dir), None) = (args.next(), args.next()) else {
-        eprintln!("usage: lab-smoke <directory>");
-        return ExitCode::FAILURE;
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let (dir, pty) = match args.as_slice() {
+        [dir] => (dir, false),
+        [arg, dir] if arg == "--pty" => (dir, true),
+        _ => {
+            eprintln!("usage: lab-smoke [--pty] <directory>");
+            return ExitCode::FAILURE;
+        }
     };
-    match timeout(Duration::from_secs(30), run(Path::new(&dir))).await {
+    match timeout(Duration::from_secs(30), run(Path::new(dir), pty)).await {
         Ok(Ok(())) => {
             println!("session.ready 137x43 window={OUTPUT_WINDOW_BYTES}");
-            println!("session.closed revoked");
+            if pty {
+                println!("OpenSSH: stty 43 137 -> 27 91, UTF-8, ANSI, SIGINT, exit 7");
+            } else {
+                println!("session.closed revoked");
+            }
             ExitCode::SUCCESS
         }
         _ => {

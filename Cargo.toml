@@ -10,6 +10,8 @@ rust-version = "1.96"
 publish = false
 
 [workspace.dependencies]
+russh = { version = "0.67.1", default-features = false, features = ["aws-lc-rs", "cipher-aes-gcm", "kex-ecdh", "kex-mlkem", "key-ecdsa"] }
+zeroize = "1"
 dn7-protocol = { path = ".deps/DN7-Core/crates/dn7-protocol" }
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
@@ -46,6 +48,9 @@ workspace = true
 
 [dependencies]
 base64 = "0.22"
+bytes = "1"
+russh.workspace = true
+zeroize.workspace = true
 dn7-protocol.workspace = true
 axum.workspace = true
 tokio.workspace = true
@@ -60,5 +65,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+rand = "0.10"
 tokio = { workspace = true, features = ["test-util"] }
 rcgen.workspace = true

@@ -69,6 +69,10 @@ fn issue(
 
 /// Initialize a new private directory. Ports are terminal, admin, control, API.
 pub fn init(dir: &Path, ports: [u16; 4]) -> Result<()> {
+    init_for_origin(dir, ports, false)
+}
+
+pub fn init_for_origin(dir: &Path, ports: [u16; 4], web: bool) -> Result<()> {
     let [terminal, admin, control, api] =
         ports.map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
     if api.port() == 0 || [terminal, admin, control].contains(&api) {
@@ -79,7 +83,11 @@ pub fn init(dir: &Path, ports: [u16; 4]) -> Result<()> {
         terminal,
         admin,
         control,
-        web_origin: format!("https://{api}"),
+        web_origin: if web {
+            crate::WEB_ORIGIN.to_string()
+        } else {
+            format!("https://{api}")
+        },
         max_sessions: 32,
     };
     settings.validate()?;

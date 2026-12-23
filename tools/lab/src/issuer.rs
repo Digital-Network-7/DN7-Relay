@@ -27,7 +27,7 @@ use ring::{digest, hmac, rand::SystemRandom};
 use thiserror::Error;
 use uuid::Uuid;
 
-const PROFILE: &[u8] =
+pub(crate) const PROFILE: &[u8] =
     include_bytes!("../../../.deps/DN7-Core/contracts/v1/fixtures/valid/request/create.json");
 const TICKET_TTL: Duration = Duration::from_secs(30);
 const SETUP_LIMIT: Duration = Duration::from_secs(20);
@@ -58,6 +58,7 @@ pub struct Issuer {
     relay_url: String,
     relay: RelayId,
     profile: CreateSession,
+    pub(crate) openssh: Option<crate::openssh::Fixture>,
     ttl_ms: Option<NonZeroU32>,
     ticket_key: hmac::Key,
     epoch: u64,
@@ -102,6 +103,7 @@ impl Issuer {
         Self {
             relay_url,
             relay: crate::setup::RELAY_ID.parse().expect("pinned lab relay ID"),
+            openssh: None,
             profile: http::decode_request(PROFILE).expect("pinned Core request fixture"),
             ttl_ms: u32::try_from(ttl.as_millis())
                 .ok()
@@ -315,15 +317,21 @@ impl Issuer {
                         identity_id: self.profile.identity_id,
                         purpose: self.profile.purpose,
                         terminal: record.terminal,
-                        target: Target::PublicSsh {
-                            host: "host.example.invalid".into(),
-                            port: NonZeroU16::new(22).expect("nonzero test port"),
-                        },
+                        target: self.openssh.as_ref().map_or_else(
+                            || Target::PublicSsh {
+                                host: "host.example.invalid".into(),
+                                port: NonZeroU16::new(22).expect("nonzero test port"),
+                            },
+                            crate::openssh::Fixture::target,
+                        ),
                         config_version: SequenceNumber::new(1),
-                        host_key_policy: HostKeyPolicy::Pinned {
-                            algorithm: "ssh-ed25519".into(),
-                            fingerprint: "SHA256:EXAMPLE_ONLY".into(),
-                        },
+                        host_key_policy: self.openssh.as_ref().map_or_else(
+                            || HostKeyPolicy::Pinned {
+                                algorithm: "ssh-ed25519".into(),
+                                fingerprint: "SHA256:EXAMPLE_ONLY".into(),
+                            },
+                            crate::openssh::Fixture::pin,
+                        ),
                         budget_ref: "lab-budget".into(),
                         session_lease_id: lease_id,
                         lease_ttl_ms: ttl,

@@ -1,5 +1,8 @@
 //! Per-terminal owner. The transport is responsible for cancellation, timers
 //! and binding Core's transitions to the same control generation.
+mod forwarding;
+pub use forwarding::{Input, Output, Pty, PtyReader, PtyWriter};
+
 use crate::{
     control::{Channel, RPC_TIMEOUT},
     ws::Socket,
@@ -42,7 +45,12 @@ pub trait Target: Clone + Send + Sync + 'static {
 }
 
 pub trait Connection: Send {
-    fn open_pty(&mut self, size: TerminalSize) -> impl Future<Output = Outcome<()>> + Send;
+    type Reader: PtyReader;
+    type Writer: PtyWriter;
+    fn open_pty(
+        self,
+        size: TerminalSize,
+    ) -> impl Future<Output = Outcome<Pty<Self::Reader, Self::Writer>>> + Send;
 }
 
 fn fresh() -> RequestId {
@@ -191,13 +199,6 @@ impl Owner {
                     if self.closing {
                         return Err(ProtocolInvalidState);
                     }
-                    // Valid ACKs and resizes may be continuously readable.
-                    // Poll the pending RPC once per message, including its timer.
-                    self.check()?;
-                    if let std::task::Poll::Ready(result) = futures_util::poll!(&mut op) {
-                        self.check()?;
-                        return result;
-                    }
                 }
                 result = &mut op => {
                     self.check()?;
@@ -217,7 +218,8 @@ impl Owner {
         start: Instant,
         attach: Correlated<terminal::Attach>,
         target: T,
-    ) -> Outcome<T::Connection> {
+    ) -> Outcome<Pty<<T::Connection as Connection>::Reader, <T::Connection as Connection>::Writer>>
+    {
         let (pending, redeem) =
             PendingGrant::begin(attach, fresh()).map_err(|_| AuthInvalidGrant)?;
         let sent = start.elapsed();
@@ -240,13 +242,19 @@ impl Owner {
             .confirm_connecting(&ack, &mut g.lease, start.elapsed())
             .map_err(|_| AuthInvalidGrant)?;
         let data = g.data.clone();
-        let mut connection = self.wait(reader, target.connect(&data)).await?;
+        let connection = self.wait(reader, target.connect(&data)).await?;
         let g = self.grant.as_mut().ok_or(AuthInvalidGrant)?;
         self.machine
             .begin_pty(&mut g.lease, start.elapsed())
             .map_err(|_| AuthInvalidGrant)?;
-        self.wait(reader, connection.open_pty(data.terminal))
+        let pty = self
+            .wait(reader, connection.open_pty(data.terminal))
             .await?;
+        if !pty.early.is_empty() {
+            self.machine
+                .buffer_output(pty.early.len())
+                .map_err(|_| ProtocolInvalidState)?;
+        }
         self.machine.pty_ready().map_err(|_| ProtocolInvalidState)?;
         let ready = self
             .grant
@@ -274,70 +282,7 @@ impl Owner {
         self.machine
             .ready_sent()
             .map_err(|_| ProtocolInvalidState)?;
-        Ok(connection)
-    }
-
-    async fn renew(&mut self, reader: &mut In) -> Outcome<()> {
-        let id = fresh();
-        let g = self.grant.as_mut().ok_or(AuthInvalidGrant)?;
-        let sent = g.start.elapsed();
-        let request = g
-            .lease
-            .begin_renewal(id, sent)
-            .map_err(|_| AuthInvalidGrant)?;
-        let reply = self
-            .request(
-                reader,
-                Up::Renew(Correlated {
-                    request_id: id,
-                    payload: request,
-                }),
-            )
-            .await;
-        let g = self.grant.as_mut().ok_or(AuthInvalidGrant)?;
-        let Ok(Down::Renewed(reply)) = reply else {
-            let _ = g.lease.discard_renewal(id);
-            return Err(reply.err().unwrap_or(ProtocolInvalidState));
-        };
-        g.lease
-            .accept_renewal(reply.request_id, &reply.payload, g.start.elapsed())
-            .map_err(|_| AuthInvalidGrant)?;
-        let ttl = Duration::from_millis(reply.payload.lease_ttl_ms.get().into());
-        g.expires = g.start + sent + ttl;
-        g.renew_at = g.start + sent + ttl / 3;
-        Ok(())
-    }
-
-    // M2.2 keeps the authorized session alive for renewal/revocation tests.
-    // No terminal byte stream is produced or forwarded by this milestone.
-    async fn active(&mut self, reader: &mut In) -> Outcome<()> {
-        loop {
-            let g = self.grant.as_ref().ok_or(AuthInvalidGrant)?;
-            let renew = g.renew_at;
-            self.deadline = g.expires;
-            self.check()?;
-            tokio::select! {
-                biased;
-                _ = self.channel.closed() => return Err(RelayUnavailable),
-                event = self.events.recv() => {
-                    if self.revoke(event.map_err(|_| RelayUnavailable)?) {
-                        return Err(AuthInvalidGrant);
-                    }
-                }
-                _ = sleep_until(self.deadline) => return Err(AuthInvalidGrant),
-                _ = sleep_until(renew) => self.renew(reader).await?,
-                incoming = input(reader) => {
-                    let msg = incoming?;
-                    self.machine
-                        .on_client(&msg)
-                        .map_err(|_| ProtocolInvalidState)?;
-                    if matches!(msg, Client::Close(_)) {
-                        self.closing = true;
-                        return Ok(());
-                    }
-                }
-            }
-        }
+        Ok(pty)
     }
 
     async fn finish(&mut self, normal: bool) {
@@ -397,23 +342,21 @@ pub(crate) async fn serve<T: Target>(socket: Browser, channel: Channel, target: 
         .establish(&mut reader, &mut out, start, attach, target)
         .await;
     let entered = opened.is_ok();
+    let mut available = Some(out);
     let outcome = match opened {
-        Ok(connection) => {
-            let result = owner.active(&mut reader).await;
-            drop(connection);
-            result
-        }
+        Ok(pty) => owner.active(&mut reader, &mut available, pty).await,
         Err(code) => Err(code),
     };
     owner.machine.stop();
-    if owner.ready_write_pending {
-        drop(out);
+    let Some(mut out) = available.filter(|_| !owner.ready_write_pending) else {
         drop(reader);
         let _ = timeout(RPC_TIMEOUT, owner.finish(false)).await;
         return;
-    }
+    };
     let reason = if owner.closing {
         Some(Reason::User)
+    } else if outcome.is_ok() {
+        Some(Reason::Exit)
     } else if entered && owner.revoke_reason.is_some() {
         owner.revoke_reason
     } else if entered && !owner.channel.alive() {
@@ -426,7 +369,7 @@ pub(crate) async fn serve<T: Target>(socket: Browser, channel: Channel, target: 
     let last = if let Some(reason) = reason {
         Terminal::Closed(terminal::Closed {
             reason,
-            exit_code: None,
+            exit_code: outcome.as_ref().ok().copied().flatten(),
         })
     } else {
         Terminal::Error(Failure {
@@ -434,7 +377,7 @@ pub(crate) async fn serve<T: Target>(socket: Browser, channel: Channel, target: 
             payload: ErrorPayload::new(outcome.err().unwrap_or(RelayUnavailable), true, false),
         })
     };
-    let normal = entered && owner.closing;
+    let normal = entered && matches!(reason, Some(Reason::User | Reason::Exit));
     let _ = tokio::join!(
         timeout(RPC_TIMEOUT, owner.finish(normal)),
         timeout(RPC_TIMEOUT, async {

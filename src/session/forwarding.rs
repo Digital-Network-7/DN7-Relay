@@ -1,0 +1,288 @@
+//! One owner serializes Core transitions. No spawned task can keep writing
+//! to the user or SSH after its owner is dropped.
+use super::*;
+use bytes::Bytes;
+use dn7_protocol::v1::{MAX_BINARY_BYTES, control::Renew};
+use futures_util::stream::FuturesUnordered;
+use std::collections::VecDeque;
+
+const STALL: Duration = Duration::from_secs(30);
+
+pub enum Input {
+    Data(Bytes),
+    Resize(TerminalSize),
+}
+
+pub enum Output {
+    Data(Bytes),
+    Exit(Option<u32>),
+}
+
+pub struct Pty<R, W> {
+    pub reader: R,
+    pub writer: W,
+    /// Kept private to this session until both setup confirmations have arrived.
+    pub early: Bytes,
+}
+
+/// Reading must be cancellation-safe. No unbounded read-ahead.
+pub trait PtyReader: Send {
+    fn read(&mut self) -> impl Future<Output = Outcome<Output>> + Send;
+}
+
+/// Complete a whole action in order. An incomplete action is dropped only
+/// when the entire session terminates, and is never retried.
+pub trait PtyWriter: Send {
+    fn write(&mut self, item: Input) -> impl Future<Output = Outcome<()>> + Send;
+}
+
+// Core accounts for queued and in-flight bytes together. Each resize is
+// coalesced only with the immediately preceding resize, never across input.
+#[derive(Default)]
+struct InputQueue {
+    commands: VecDeque<Input>,
+}
+impl InputQueue {
+    fn push(&mut self, item: Input) {
+        if let Input::Resize(size) = item
+            && let Some(Input::Resize(prev)) = self.commands.back_mut()
+        {
+            *prev = size;
+            return;
+        }
+        self.commands.push_back(item);
+    }
+}
+
+async fn write_input<W: PtyWriter>(mut writer: W, item: Input) -> Outcome<(W, usize)> {
+    let bytes = match &item {
+        Input::Data(bytes) => bytes.len(),
+        Input::Resize(_) => 0,
+    };
+    writer.write(item).await?;
+    Ok((writer, bytes))
+}
+
+async fn write_output(mut out: Out, data: Bytes) -> Outcome<(Out, usize)> {
+    let len = data.len();
+    out.send(Message::Binary(data))
+        .await
+        .map_err(|_| RelayUnavailable)?;
+    Ok((out, len))
+}
+
+struct Renewal {
+    id: RequestId,
+    sent: Duration,
+    reply: Outcome<Down>,
+}
+
+impl Grant {
+    fn renew(
+        &mut self,
+        channel: Channel,
+    ) -> Outcome<impl Future<Output = Renewal> + Send + 'static> {
+        let id = fresh();
+        let sent = self.start.elapsed();
+        let payload: Renew = self
+            .lease
+            .begin_renewal(id, sent)
+            .map_err(|_| AuthInvalidGrant)?;
+        Ok(async move {
+            let reply = channel
+                .request(Up::Renew(Correlated {
+                    request_id: id,
+                    payload,
+                }))
+                .await;
+            Renewal { id, sent, reply }
+        })
+    }
+
+    fn complete(&mut self, renewal: Renewal) -> Outcome<()> {
+        let Renewal { id, sent, reply } = renewal;
+        let Ok(Down::Renewed(reply)) = reply else {
+            let _ = self.lease.discard_renewal(id);
+            return Err(reply.err().unwrap_or(ProtocolInvalidState));
+        };
+        self.lease
+            .accept_renewal(reply.request_id, &reply.payload, self.start.elapsed())
+            .map_err(|_| AuthInvalidGrant)?;
+        let ttl = Duration::from_millis(reply.payload.lease_ttl_ms.get().into());
+        self.expires = self.start + sent + ttl;
+        self.renew_at = self.start + sent + ttl / 3;
+        Ok(())
+    }
+}
+
+enum Traffic {
+    Client(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>),
+    Remote(Outcome<Output>),
+}
+
+impl Owner {
+    fn client_frame(&mut self, msg: Message, queue: &mut InputQueue) -> Outcome<()> {
+        match msg {
+            Message::Text(body) => {
+                let msg =
+                    terminal::decode_client(body.as_bytes()).map_err(|_| ProtocolInvalidState)?;
+                self.machine
+                    .on_client(&msg)
+                    .map_err(|_| ProtocolInvalidState)?;
+                match msg {
+                    Client::Close(_) => self.closing = true,
+                    Client::Resize(size) => queue.push(Input::Resize(size)),
+                    Client::Ack(_) => {}
+                    Client::Attach(_) => return Err(ProtocolInvalidState),
+                }
+            }
+            Message::Binary(data) if !data.is_empty() => {
+                self.machine
+                    .receive_input(data.len())
+                    .map_err(|_| ProtocolInvalidState)?;
+                // Compact the slice so many small messages cannot retain an
+                // entire transport buffer per queued byte.
+                queue.push(Input::Data(Bytes::copy_from_slice(&data)));
+            }
+            Message::Binary(_) | Message::Ping(_) | Message::Pong(_) => {}
+            _ => return Err(ProtocolInvalidState),
+        }
+        Ok(())
+    }
+
+    pub(super) async fn active<R: PtyReader, W: PtyWriter>(
+        &mut self,
+        browser: &mut In,
+        out: &mut Option<Out>,
+        pty: Pty<R, W>,
+    ) -> Outcome<Option<u32>> {
+        let Pty {
+            mut reader,
+            writer,
+            mut early,
+        } = pty;
+        let mut writer = Some(writer);
+        let mut queue = InputQueue::default();
+        // Each set has at most one entry. A renewal and both independent
+        // writes may be outstanding while control messages keep flowing.
+        let mut to_ssh = FuturesUnordered::new();
+        let mut to_web = FuturesUnordered::new();
+        let mut renewals = FuturesUnordered::new();
+        let mut output_stall: Option<Instant> = None;
+        let mut input_stall: Option<Instant> = None;
+        loop {
+            let g = self.grant.as_ref().ok_or(AuthInvalidGrant)?;
+            self.deadline = g.expires;
+            let renew_at = g.renew_at;
+            self.check()?;
+
+            if to_ssh.is_empty()
+                && let Some(item) = queue.commands.pop_front()
+            {
+                input_stall = Some(Instant::now() + STALL);
+                to_ssh.push(write_input(
+                    writer.take().ok_or(ProtocolInvalidState)?,
+                    item,
+                ));
+            }
+            let credit = self.machine.output_available();
+            let writable = credit.min(MAX_BINARY_BYTES).min(early.len());
+            if to_web.is_empty() && writable != 0 {
+                self.machine
+                    .send_output(writable)
+                    .map_err(|_| ProtocolInvalidState)?;
+                output_stall.get_or_insert_with(|| Instant::now() + STALL);
+                to_web.push(write_output(
+                    out.take().ok_or(ProtocolInvalidState)?,
+                    early.split_to(writable),
+                ));
+            }
+            let stall = output_stall.into_iter().chain(input_stall).min();
+            let may_read = early.is_empty() && to_web.is_empty() && credit > 0;
+            tokio::select! {
+                biased;
+                _ = self.channel.closed() => return Err(RelayUnavailable),
+                event = self.events.recv() => {
+                    if self.revoke(event.map_err(|_| RelayUnavailable)?) {
+                        return Err(AuthInvalidGrant);
+                    }
+                }
+                _ = sleep_until(self.deadline) => return Err(AuthInvalidGrant),
+                _ = sleep_until(stall.unwrap_or(self.deadline)), if stall.is_some() => {
+                    return Err(ErrorCode::TerminalSlowConsumer);
+                }
+                Some(renewal) = renewals.next(), if !renewals.is_empty() => {
+                    self.check()?;
+                    self.grant.as_mut().ok_or(AuthInvalidGrant)?.complete(renewal)?;
+                }
+                _ = sleep_until(renew_at), if renewals.is_empty() => {
+                    let grant = self.grant.as_mut().ok_or(AuthInvalidGrant)?;
+                    renewals.push(grant.renew(self.channel.clone())?);
+                }
+                // A client may acknowledge a frame as soon as send completes.
+                // Record the completion before admitting any receipt for it.
+                Some(result) = to_web.next(), if !to_web.is_empty() => {
+                    let (sink, len) = result?;
+                    *out = Some(sink);
+                    self.machine.commit_output(len).map_err(|_| ProtocolInvalidState)?;
+                }
+                Some(result) = to_ssh.next(), if !to_ssh.is_empty() => {
+                    let (sink, len) = result?;
+                    writer = Some(sink);
+                    input_stall = None;
+                    if len > 0 {
+                        self.machine.input_written(len).map_err(|_| ProtocolInvalidState)?;
+                    }
+                }
+                event = async {
+                    // Fair selection between two high-volume data sources.
+                    tokio::select! {
+                        frame = browser.next() => Traffic::Client(frame),
+                        output = reader.read(), if may_read => Traffic::Remote(output),
+                    }
+                } => match event {
+                    Traffic::Client(Some(Ok(msg))) => {
+                        let previous = self.machine.consumed();
+                        self.client_frame(msg, &mut queue)?;
+                        if self.closing {
+                            return Ok(None);
+                        }
+                        if previous != self.machine.consumed() {
+                            output_stall = (self.machine.output_available() != OUTPUT_WINDOW_BYTES as usize)
+                                .then(|| Instant::now() + STALL);
+                        }
+                    }
+                    Traffic::Client(_) => return Err(RelayUnavailable),
+                    Traffic::Remote(event) => match event? {
+                        Output::Data(bytes) => {
+                            if bytes.is_empty() || bytes.len() > OUTPUT_WINDOW_BYTES as usize {
+                                return Err(ProtocolInvalidState);
+                            }
+                            early = bytes;
+                        }
+                        Output::Exit(code) => return Ok(code),
+                    },
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resize_order_around_binary_input_is_stable() {
+        let mut queue = InputQueue::default();
+        for cols in 1..=100 {
+            queue.push(Input::Resize(TerminalSize::try_new(cols, 27).unwrap()));
+        }
+        queue.push(Input::Data(Bytes::from_static(b"\x03")));
+        queue.push(Input::Resize(TerminalSize::try_new(91, 27).unwrap()));
+        assert_eq!(queue.commands.len(), 3);
+        assert!(matches!(queue.commands.pop_front(), Some(Input::Resize(s)) if s.cols()==100));
+        assert!(matches!(queue.commands.pop_front(), Some(Input::Data(b)) if b.as_ref()==b"\x03"));
+        assert!(matches!(queue.commands.pop_front(), Some(Input::Resize(s)) if s.cols()==91));
+    }
+}

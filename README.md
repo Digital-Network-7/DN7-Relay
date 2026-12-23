@@ -6,9 +6,9 @@
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-DN7 Relay is the data plane for DN7. In **M2.1–M2.2**, you can test how a terminal session is authorized and revoked on one machine.
+DN7 Relay handles the DN7 data plane. The local environment supports the Core V1 authorization lifecycle and an interactive SSH terminal with bounded input, output credit, window changes, cancellation and exit status.
 
-The [local lab](tools/lab/README.md) runs a test authority, a relay and a client as separate processes. It uses HTTPS, WebSockets over TLS and a mutually authenticated control channel. The target counts simulated connection and PTY requests. It never dials a host or starts a shell. Real SSH is planned for M2.3.
+The [lab](tools/lab/README.md) uses an isolated authority on HTTPS and a mutually authenticated WSS control channel. Run either the simulated target for deterministic faults or a real loopback OpenSSH PTY with a restricted test program. The [SSH adapter](src/ssh.rs) validates the host key before requesting an identity. Only the explicit test tools supply a target policy at this stage. Production admission remains disabled.
 
 ## Build and test
 

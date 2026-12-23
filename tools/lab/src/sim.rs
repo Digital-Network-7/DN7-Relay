@@ -4,7 +4,7 @@ use dn7_protocol::{
     types::TerminalSize,
     v1::control::{Accepted, HostKeyPolicy, Target as Endpoint},
 };
-use dn7_relay::session::{Connection, Target};
+use dn7_relay::session::{Connection, Input, Output, Pty, PtyReader, PtyWriter, Target};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -45,9 +45,30 @@ impl Target for Simulated {
     }
 }
 impl Connection for SimConnection {
-    async fn open_pty(&mut self, _size: TerminalSize) -> Result<(), ErrorCode> {
+    type Reader = Self;
+    type Writer = NoInput;
+    async fn open_pty(self, _size: TerminalSize) -> Result<Pty<Self, NoInput>, ErrorCode> {
         self.0.ptys.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        Ok(Pty {
+            reader: self,
+            writer: NoInput,
+            early: Default::default(),
+        })
+    }
+}
+
+pub struct NoInput;
+impl PtyReader for SimConnection {
+    async fn read(&mut self) -> Result<Output, ErrorCode> {
+        std::future::pending().await
+    }
+}
+impl PtyWriter for NoInput {
+    async fn write(&mut self, item: Input) -> Result<(), ErrorCode> {
+        match item {
+            Input::Data(_) => Err(ErrorCode::ProtocolInvalidState),
+            Input::Resize(_) => Ok(()),
+        }
     }
 }
 impl Drop for SimConnection {

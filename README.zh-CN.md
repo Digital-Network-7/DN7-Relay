@@ -6,9 +6,9 @@
   <a href="README.md">English</a> · <strong>简体中文</strong>
 </p>
 
-DN7 Relay 是 DN7 的数据平面。**M2.1–M2.2** 可以在一台机器上验证终端会话的授权与撤销。
+DN7 Relay 承担 DN7 数据转发。本地环境已支持 Core V1 会话授权与交互式 SSH 终端，包括有界输入、输出窗口、调整尺寸、撤销和退出状态。
 
-[本地联调环境](tools/lab/README.zh-CN.md)分别运行测试授权服务、中继和客户端，使用 HTTPS、WSS 和双向 TLS 认证的控制连接。模拟目标只记录连接与 PTY 请求次数，不连接真实主机，也不启动 Shell。真实 SSH 计划在 M2.3 接入。
+[本地联调环境](tools/lab/README.zh-CN.md)使用独立 HTTPS 授权服务和双向认证的 WSS 控制连接。既可用模拟目标注入故障，也可以运行本机回环 OpenSSH 的真实 PTY 与受限测试程序。[SSH 适配器](src/ssh.rs)在核验主机密钥后才请求身份。目前只有显式运行的测试工具提供目标策略，生产入口保持关闭。
 
 ## 构建与测试
 

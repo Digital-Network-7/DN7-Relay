@@ -1,7 +1,7 @@
-//! The simulated target cannot open a TCP connection or authenticate to SSH.
+//! The default target cannot access SSH. --openssh selects one test fixture.
 use dn7_relay::{config::Settings, runtime, tls::Identity};
 use dn7_relay_lab::{lab_settings, sim::Simulated};
-use std::{path::PathBuf, process::ExitCode};
+use std::process::ExitCode;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -12,10 +12,13 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 async fn start() -> dn7_relay::Result<()> {
-    let dir = PathBuf::from(std::env::args_os().nth(1).ok_or("expected lab directory")?);
+    let (dir, fixture) = dn7_relay_lab::arguments()?;
     let (settings, _): (Settings, _) = lab_settings(&dir)?;
     let tls = Identity::load(&dir)?;
     // Boot credentials are single-use, even after a crash.
     std::fs::File::create_new(dir.join("instance.claimed"))?;
-    runtime::run(settings, tls, Simulated::default()).await
+    match fixture {
+        Some(policy) => runtime::run(settings, tls, dn7_relay::ssh::Ssh(policy)).await,
+        None => runtime::run(settings, tls, Simulated::default()).await,
+    }
 }

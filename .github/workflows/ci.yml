@@ -48,3 +48,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --frozen -- -D warnings
       - run: cargo test --workspace --frozen
       - run: cargo doc --workspace --no-deps --frozen
+      - name: Verify the isolated OpenSSH terminal
+        if: matrix.toolchain == 'pinned'
+        run: |
+          cargo build --frozen -p dn7-relay-lab --bins
+          python3 tools/lab/openssh.py --check

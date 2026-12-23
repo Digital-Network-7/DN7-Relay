@@ -39,3 +39,6 @@ api.token
 api.addr
 instance.id
 instance.claimed
+ssh-target.json
+__pycache__/
+*.pyc

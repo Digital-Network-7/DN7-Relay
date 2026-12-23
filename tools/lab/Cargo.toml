@@ -10,6 +10,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+russh.workspace = true
+zeroize.workspace = true
 dn7-relay = { path = "../.." }
 dn7-protocol.workspace = true
 uuid.workspace = true
