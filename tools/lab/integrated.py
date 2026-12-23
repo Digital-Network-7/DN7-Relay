@@ -31,7 +31,8 @@ LOCALHOST = "127.0.0.1"
 
 class Browser:
     """Minimal first-party HTTP upstream client, restricted to our own child."""
-    def __init__(self, process, port):
+    def __init__(self, process, port, *, management=False):
+        self.prefix = '/admin/v1/' if management else '/api/v1/'
         self.process = process
         self.port = port
         self.headers = {"Origin": ORIGIN}
@@ -44,7 +45,7 @@ class Browser:
             headers["Content-Type"] = "application/json"
         http = HTTPConnection(LOCALHOST, self.port, timeout=10)
         try:
-            http.request(method, "/api/v1/" + path,
+            http.request(method, self.prefix + path,
                          body=None if data is None else json.dumps(data), headers=headers)
             response = http.getresponse()
             body = response.read(65537)
@@ -67,7 +68,7 @@ def spawn(stack, command, **options):
     return child
 
 
-def start_server(stack, server, data, port, policy=None, files=None, meter=None):
+def start_server(stack, server, data, port, policy=None, files=None, meter=None, budget=None):
     address = f"{LOCALHOST}:{port}"
     command = [server, "--data-dir", data, "--listen", address, "--origin", ORIGIN]
     if policy:
@@ -76,14 +77,21 @@ def start_server(stack, server, data, port, policy=None, files=None, meter=None)
         command.extend(["--transfer-dir", files.policy])
     if meter:
         command.extend(["--metering-dir", meter / "server"])
-    child = spawn(stack, command, stdout=subprocess.PIPE)
+    if budget:
+        command.extend(["--node-budget-dir", budget.policy, "--admin-dir", budget.management])
+    child = spawn(stack, command, stdout=subprocess.PIPE, bufsize=0)
+    if budget:
+        if not select.select([child.stdout], [], [], 10)[0]:
+            raise RuntimeError("management startup timed out")
+        budget.bind(child, Browser, child.stdout.readline(256))
     if not select.select([child.stdout], [], [], 10)[0] or (
             child.stdout.readline(256) != f"DN7 Server listening on {address}\n".encode()):
         raise RuntimeError("could not start the isolated Server")
     return Browser(child, port)
 
 
-def configure_workspace(stack, server, work, source, port, credentials, file_bins=None, meter=None):
+def configure_workspace(stack, server, work, source, port, credentials, file_bins=None,
+                        meter=None, budget=None):
     data = work / "data"
     data.mkdir()
     api = start_server(stack, server, data, port)
@@ -143,7 +151,10 @@ def configure_workspace(stack, server, work, source, port, credentials, file_bin
     if meter:
         from metering_lab import enroll
         enroll(file_bins, meter, user["id"], data, source, node, files.node)
-    return node, client, ids, start_server(stack, server, data, port, server_dir, files, meter), files
+    if budget:
+        budget.prepare(server, data, cfg["relay_id"])
+    api = start_server(stack, server, data, port, server_dir, files, meter, budget)
+    return node, client, ids, api, files
 
 
 def start_signer(stack, node, source):
@@ -220,7 +231,10 @@ def main():
     parser.add_argument("--limit-check", action="store_true", help="test refusal without excess credit")
     parser.add_argument("--metered", action="store_true", help="require live server accounting")
     parser.add_argument("--meter-loss", action="store_true", help="end the test authority mid-upload")
+    parser.add_argument("--node-budget", action="store_true", help="check operator drain and hard stop")
     args = parser.parse_args()
+    if args.node_budget and (not args.check or not args.metered or args.long_run or args.meter_loss):
+        parser.error("--node-budget requires --check --files --metered without --long-run or --meter-loss")
     if args.meter_loss and (not args.check or not args.metered or args.long_run):
         parser.error("--meter-loss requires --check --files --metered without --long-run")
     if args.metered and (not args.files or args.paced or args.limit_check):
@@ -249,8 +263,13 @@ def main():
         port = int((root / "api.addr").read_text().split(":")[1]) if args.check else 18700
         credentials = dict(email=secrets.token_hex(8) + "@example.invalid",
                            password=secrets.token_urlsafe(24))
+        budget = None
+        if args.node_budget:
+            from node_budget_lab import NodeBudget
+            budget = NodeBudget(work)
         node, client, ids, api, files = configure_workspace(
-            stack, args.server.resolve(), work, root, port, credentials, bindir if args.files else None, meter)
+            stack, args.server.resolve(), work, root, port, credentials,
+            bindir if args.files else None, meter, budget)
         if args.paced:
             from pacing_lab import configure_pacing, verify_pacing
             configure_pacing(node, files)
@@ -282,6 +301,8 @@ def main():
             children.append(relay("files", files.node))
         try:
             api.call("POST", "auth/login", 200, credentials)
+            if budget:
+                budget.open(api, ids, initial=True)
             deadline = time.monotonic() + 12
             while True:
                 if any(p.poll() is not None for p in children) or time.monotonic() > deadline:
@@ -292,7 +313,10 @@ def main():
                             and (files is None or files.ready(api, ids))):
                         break
                 time.sleep(0.05)
-            if args.meter_loss:
+            if budget:
+                budget.exercise(api, ids, files,
+                                lambda: exercise_terminal(api, ids, bindir, client, admin), relays)
+            elif args.meter_loss:
                 from metering_lab import verify_loss
 
                 def recover():

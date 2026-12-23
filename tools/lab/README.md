@@ -93,7 +93,7 @@ Omit `--check` to start a browser workspace on `https://localhost:5173` with the
 
 ## File workspace
 
-Build DN7 Server with file enrollment checks, for example [the compatible revision used in CI](https://github.com/Digital-Network-7/DN7-Server/tree/86a4d841a5a4580578829d585f06b93e94b36a994763c1a16688093400d9eeda). The test also changes root, permissions, size, user and budget, one at a time. Each must fail before the Relay claims its boot identity. The following command adds an independently authenticated role with an HTTPS data endpoint, an isolated SSH signer and a single approved local OpenSSH account. Run on a trusted machine under an unprivileged account with `sftp-server` installed.
+Build DN7 Server with file enrollment checks, for example [the compatible revision used in CI](https://github.com/Digital-Network-7/DN7-Server/tree/c28f93b3ed4eafa009d49ff7afd836efd4c34ce719746cf247e05bc4f897e2fc). The test also changes root, permissions, size, user and budget, one at a time. Each must fail before the Relay claims its boot identity. The following command adds an independently authenticated role with an HTTPS data endpoint, an isolated SSH signer and a single approved local OpenSSH account. Run on a trusted machine under an unprivileged account with `sftp-server` installed.
 
 ```sh
 python3 -B tools/lab/integrated.py --check --files --server ../DN7-Server/target/debug/dn7-server
@@ -122,7 +122,7 @@ Each role receives an optional `budget_simulation` object inside its private `ad
 
 ## Two roles sharing one Server allowance
 
-Build the [pinned Server](https://github.com/Digital-Network-7/DN7-Server/tree/86a4d841a5a4580578829d585f06b93e94b36a994763c1a16688093400d9eeda) and use its local debug binary. Only the lab processes trust the temporary certificates. All automated checks select loopback ports dynamically.
+Build the [pinned Server](https://github.com/Digital-Network-7/DN7-Server/tree/c28f93b3ed4eafa009d49ff7afd836efd4c34ce719746cf247e05bc4f897e2fc) and use its local debug binary. Only the lab processes trust the temporary certificates. All automated checks select loopback ports dynamically.
 
 ```sh
 cargo build --workspace --bins --frozen
@@ -137,3 +137,13 @@ python3 -B tools/lab/integrated.py --check --files --metered --meter-loss --serv
 The first run checks missing or altered authorization, directory listing without traffic, a paused upload with a concurrent PTY, subsequent downloads, concurrent creates, cancellation and exact agreement between both Relay processes and the account API. The long check also verifies intermediate account snapshots and crosses the initial lease. The last check kills only its own temporary Server child while the transfer is blocked, verifies that both enrolled roles exit, then opens the same temporary database in maintenance mode to verify the original hold survives. A partial upload cannot be published, billed on assumption or deleted after loss of authority.
 
 To exercise WebApp, use `--files --metered` without `--check` in the existing private browser workflow. It additionally reserves loopback port 18447. Never run an automated test against an existing personal profile.
+
+## Provider budget, drain and hard stop
+
+```sh
+python3 -B tools/lab/integrated.py --check --files --metered --node-budget --server "$server"
+```
+
+[The node exercise](node_budget_lab.py) provisions a temporary, separate operator and the [pinned Server policy](https://github.com/Digital-Network-7/DN7-Server/blob/c28f93b3ed4eafa009d49ff7afd836efd4c34ce719746cf247e05bc4f897e2fc/docs/node-budget.md). No provider account is contacted. One synthetic aggregate limit covers both roles. A new observation alone cannot unlock the node. A drain prevents new grants, invalidates unused tickets and lets an existing upload finish before the original deadline. Verify the lock at the deadline, then require new evidence, an explicit resume and a new grant to download.
+
+During the second upload, stop at the hard limit while the request body is incomplete. The control revoke and meter stop race on separate connections. The test requires the matching HTTP status and error code for the first signal, a failed task, attributed cleanup, exact personal totals and no published file. Control remains available for management.

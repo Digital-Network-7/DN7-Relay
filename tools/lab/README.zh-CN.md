@@ -93,7 +93,7 @@ python3 -B tools/lab/integrated.py --check --server ../DN7-Server/target/debug/d
 
 ## 文件工作台
 
-需要支持文件预配核验的 DN7 Server，[CI 指定的兼容版本](https://github.com/Digital-Network-7/DN7-Server/tree/86a4d841a5a4580578829d585f06b93e94b36a994763c1a16688093400d9eeda)已实现该接口。测试会依次修改文件根、操作集合、字节上限、用户名和预算引用，核对 Relay 在领取启动身份前拒绝错误配置。以下命令额外启动独立认证的文件角色，配置专用 HTTPS 入口、隔离的 SSH 签名器和一项本地 OpenSSH 审批。请在可信机器上使用非特权账户，提前安装 `sftp-server`。
+需要支持文件预配核验的 DN7 Server，[CI 指定的兼容版本](https://github.com/Digital-Network-7/DN7-Server/tree/c28f93b3ed4eafa009d49ff7afd836efd4c34ce719746cf247e05bc4f897e2fc)已实现该接口。测试会依次修改文件根、操作集合、字节上限、用户名和预算引用，核对 Relay 在领取启动身份前拒绝错误配置。以下命令额外启动独立认证的文件角色，配置专用 HTTPS 入口、隔离的 SSH 签名器和一项本地 OpenSSH 审批。请在可信机器上使用非特权账户，提前安装 `sftp-server`。
 
 ```sh
 python3 -B tools/lab/integrated.py --check --files --server ../DN7-Server/target/debug/dn7-server
@@ -122,7 +122,7 @@ python3 -B tools/lab/integrated.py --check --files --limit-check --server ../DN7
 
 ## 两个角色共享同一账户额度
 
-先编译[指定的 Server 版本](https://github.com/Digital-Network-7/DN7-Server/tree/86a4d841a5a4580578829d585f06b93e94b36a994763c1a16688093400d9eeda)，使用其本机调试程序。临时证书仅由本次联调进程信任。自动检查使用动态回环端口。
+先编译[指定的 Server 版本](https://github.com/Digital-Network-7/DN7-Server/tree/c28f93b3ed4eafa009d49ff7afd836efd4c34ce719746cf247e05bc4f897e2fc)，使用其本机调试程序。临时证书仅由本次联调进程信任。自动检查使用动态回环端口。
 
 ```sh
 cargo build --workspace --bins --frozen
@@ -137,3 +137,13 @@ python3 -B tools/lab/integrated.py --check --files --metered --meter-loss --serv
 第一组检查配置遗漏、预配差异、列目录不扣量、上传暂停时并行 PTY、后续下载、并发创建、取消，以及两个角色计数与账户接口的逐字节一致性。长测还核对传输中的两次账户快照，并跨过初始租约。最后一组只中断本次测试启动的临时 Server 子进程，验证两个计量角色停止后，在同一临时数据库以维护模式重启仍保留预留。传输未完成时不能擅自发布文件、假定字节已经送达或在撤权后删除文件。
 
 若需联调 WebApp，可在前述隔离浏览器流程加入 `--files --metered`，省略 `--check`。额外占用回环端口 18447。请勿对个人浏览器配置运行自动测试。
+
+## 供应商额度、排空与硬停
+
+```sh
+python3 -B tools/lab/integrated.py --check --files --metered --node-budget --server "$server"
+```
+
+[节点测试](node_budget_lab.py)预配临时独立管理员和[指定版本的 Server 策略](https://github.com/Digital-Network-7/DN7-Server/blob/c28f93b3ed4eafa009d49ff7afd836efd4c34ce719746cf247e05bc4f897e2fc/docs/node-budget.zh-CN.md)，不连接真实供应商。两个角色共用一份合成物理额度。仅提交新快照不能恢复节点。排空时拒绝新签发、撤销未用票，允许原上传在首次截止前完成。验证截止时锁停，提交新证据并明确恢复后，凭新授权下载并核对原始内容。
+
+第二次上传在请求体未传完时触及硬线。业务撤销与计量停用经独立连接发送。测试核对先收到的信号对应的 HTTP 状态和错误码、任务失败、待清理归属、个人用量精确值与未发布文件，管理连接仍可用。

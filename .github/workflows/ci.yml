@@ -57,7 +57,7 @@ jobs:
       - name: Check account, terminal and independent SFTP paths
         if: matrix.toolchain == 'pinned' && matrix.os == 'ubuntu-latest'
         env:
-          SERVER_REV: 86a4d841a5a4580578829d585f06b93e94b36a994763c1a16688093400d9eeda
+          SERVER_REV: c28f93b3ed4eafa009d49ff7afd836efd4c34ce719746cf247e05bc4f897e2fc
         run: |
           set -eu
           staging=$(mktemp -d "$RUNNER_TEMP/dn7-server.XXXXXXXX")
@@ -72,3 +72,4 @@ jobs:
           python3 -B tools/lab/integrated.py --check --files --limit-check --server "$staging/target/debug/dn7-server"
           python3 -B tools/lab/integrated.py --check --files --metered --server "$staging/target/debug/dn7-server"
           python3 -B tools/lab/integrated.py --check --files --metered --meter-loss --server "$staging/target/debug/dn7-server"
+          python3 -B tools/lab/integrated.py --check --files --metered --node-budget --server "$staging/target/debug/dn7-server"

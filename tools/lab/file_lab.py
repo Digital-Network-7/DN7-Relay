@@ -194,16 +194,20 @@ class FileLab:
     def response(conn, grant, expected=200):
         reply = conn.getresponse()
         raw = reply.read(LIMIT + 1)
-        if (reply.status != expected or len(raw) > LIMIT
+        accepted = expected if isinstance(expected, tuple) else (expected,)
+        if (reply.status not in accepted or len(raw) > LIMIT
                 or reply.getheader("Content-Length") != str(len(raw))
                 or reply.getheader("Content-Encoding") or reply.getheader("Set-Cookie")
                 or reply.getheader("Access-Control-Allow-Origin") != "https://localhost:5173"
                 or reply.getheader("Access-Control-Allow-Credentials")
                 or "no-store" not in reply.getheader("Cache-Control", "")):
             raise RuntimeError(f"unexpected file response ({reply.status}, expected {expected})")
-        if expected != 200:
-            if set(json.loads(raw)) != {"error"} or grant["ticket"].encode() in raw:
-                raise RuntimeError("unredacted failure")
+        if reply.status != 200:
+            codes = {400: "invalid_request", 403: "transfer_denied",
+                     409: "transfer_failed", 503: "transfer_unavailable"}
+            if (reply.status not in codes or json.loads(raw) != {"error": {"code": codes[reply.status]}}
+                    or grant["ticket"].encode() in raw):
+                raise RuntimeError("unexpected or unredacted failure")
             return
         if reply.getheader("X-DN7-Transfer-Id") != grant["transfer_id"]:
             raise RuntimeError("different transfer")
