@@ -67,11 +67,13 @@ def spawn(stack, command, **options):
     return child
 
 
-def start_server(stack, server, data, port, policy=None):
+def start_server(stack, server, data, port, policy=None, files=None):
     address = f"{LOCALHOST}:{port}"
     command = [server, "--data-dir", data, "--listen", address, "--origin", ORIGIN]
     if policy:
         command.extend(["--relay-dir", policy])
+    if files:
+        command.extend(["--transfer-dir", files.policy])
     child = spawn(stack, command, stdout=subprocess.PIPE)
     if not select.select([child.stdout], [], [], 10)[0] or (
             child.stdout.readline(256) != f"DN7 Server listening on {address}\n".encode()):
@@ -79,7 +81,7 @@ def start_server(stack, server, data, port, policy=None):
     return Browser(child, port)
 
 
-def configure_workspace(stack, server, work, source, port, credentials):
+def configure_workspace(stack, server, work, source, port, credentials, file_bins=None):
     data = work / "data"
     data.mkdir()
     api = start_server(stack, server, data, port)
@@ -129,8 +131,14 @@ def configure_workspace(stack, server, work, source, port, credentials):
         shutil.copyfile(source / name, client / name)
     shutil.copyfile(node / "node.json", client / "node.json")
     relay_url = "wss://" + cfg["terminal"] + "/ws/v1/terminal"
-    (client / "account.json").write_text(json.dumps(dict(**credentials, **ids, relay_url=relay_url)))
-    return node, client, ids, start_server(stack, server, data, port, server_dir)
+    account = dict(**credentials, **ids, relay_url=relay_url)
+    files = None
+    if file_bins:
+        from file_lab import FileLab
+        files = FileLab(stack, work, file_bins, source, client, policy, admission)
+        account["transfer_origin"] = files.origin
+    (client / "account.json").write_text(json.dumps(account))
+    return node, client, ids, start_server(stack, server, data, port, server_dir, files), files
 
 
 def start_signer(stack, node, source):
@@ -175,13 +183,23 @@ def check_totals(admin, output):
         http.close()
 
 
-def exercise(api, ids, bindir, client, admin):
+def exercise_terminal(api, ids, bindir, client, admin):
     payload = dict(**ids, purpose="terminal", terminal=dict(cols=137, rows=43))
     issued = api.call("POST", "sessions", 201, payload, **{"Idempotency-Key": str(uuid.uuid4())})
     result = subprocess.run([bindir / "lab-smoke", "--issued", client], timeout=40,
                             input=json.dumps(issued).encode(), check=True, stdout=subprocess.PIPE)
     check_totals(admin, result.stdout)
-    api.call("POST", "auth/logout", 204)
+
+
+def exercise(api, ids, bindir, client, admin, files, long_run):
+    def terminal():
+        exercise_terminal(api, ids, bindir, client, admin)
+    if files:
+        files.exercise(api, ids, terminal, long_run=long_run)
+        api.call("GET", "transfers/capabilities", 401)
+    else:
+        terminal()
+        api.call("POST", "auth/logout", 204)
     api.call("GET", "sessions/capabilities", 401)
     print("DN7 Server: account, assets, mTLS grant, signer, OpenSSH and logout verified")
 
@@ -191,7 +209,11 @@ def main():
     parser.add_argument("--bin-dir", type=Path, default=Path("target/debug"))
     parser.add_argument("--server", required=True, type=Path)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--files", action="store_true", help="include an isolated Transfer V1 role")
+    parser.add_argument("--long-run", action="store_true", help="verify real ticket expiry and renewal")
     args = parser.parse_args()
+    if args.long_run and not (args.check and args.files):
+        parser.error("--long-run requires --check --files")
     if os.geteuid() == 0:
         parser.error("use an unprivileged account")
     sshd = shutil.which("sshd") or "/usr/sbin/sshd"
@@ -204,18 +226,24 @@ def main():
             prefix="dn7-integ-", dir=parent))).resolve()
         if any(c in str(work) for c in ('"', "\n", "\r", "%", "\\")):
             raise RuntimeError("unsupported test directory")
-        root, config, admin, ssh = configure(work, bindir, not args.check)
+        root, config, admin, ssh = configure(work, bindir, not args.check, files=args.files)
         port = int((root / "api.addr").read_text().split(":")[1]) if args.check else 18700
         credentials = dict(email=secrets.token_hex(8) + "@example.invalid",
                            password=secrets.token_urlsafe(24))
-        node, client, ids, api = configure_workspace(
-            stack, args.server.resolve(), work, root, port, credentials)
+        node, client, ids, api, files = configure_workspace(
+            stack, args.server.resolve(), work, root, port, credentials, bindir if args.files else None)
         log = stack.enter_context(tempfile.TemporaryFile(dir=work))
         children = [
             api.process, start_signer(stack, node, root),
             spawn(stack, [sshd, "-De", "-f", config], stderr=log),
             spawn(stack, [bindir / "dn7-relay", "--local", node], stdout=subprocess.DEVNULL),
         ]
+        if files:
+            children.extend([
+                start_signer(stack, files.node, files.secret_dir),
+                spawn(stack, [bindir / "dn7-relay", "--local-files", files.node],
+                      stdout=subprocess.DEVNULL),
+            ])
         try:
             api.call("POST", "auth/login", 200, credentials)
             deadline = time.monotonic() + 12
@@ -224,11 +252,12 @@ def main():
                     raise RuntimeError("workspace did not become ready")
                 if ready(admin, ssh):
                     items = api.call("GET", "sessions/capabilities", 200)["items"]
-                    if len(items) == 1 and items[0]["device_id"] == ids["device_id"]:
+                    if (len(items) == 1 and items[0]["device_id"] == ids["device_id"]
+                            and (files is None or files.ready(api, ids))):
                         break
                 time.sleep(0.05)
             if args.check:
-                exercise(api, ids, bindir, client, admin)
+                exercise(api, ids, bindir, client, admin, files, args.long_run)
             else:
                 api.call("POST", "auth/logout", 204)
                 print(f"DN7_TEST_DIR={client}", flush=True)

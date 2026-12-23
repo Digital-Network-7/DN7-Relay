@@ -90,3 +90,19 @@ python3 -B tools/lab/integrated.py --check --server ../DN7-Server/target/debug/d
 This check creates a fresh Server database and account, saves an identity and device through the API, restarts Server with a matching policy, starts a separate SSH signer and opens a restricted OpenSSH PTY through the actual Relay binary. It verifies dimensions, UTF-8, ANSI, Ctrl+C, exit status and logout. The temporary SSH key goes into the isolated signer and is removed from disk before the test. The launcher never modifies the system trust store, user SSH configuration or existing agent. The session response goes to the WSS client through a pipe. Only the Server and Relay exchange control messages.
 
 Omit `--check` to start a browser workspace on `https://localhost:5173` with the WebApp proxy pointing at `127.0.0.1:18700`. Relay uses ports 17443, 18443 and 19090. The launcher prints `DN7_TEST_DIR` for the browser test harness. Read the temporary `account.json` and `terminal.der` only from that private directory. Keep passwords, certificates and tickets out of logs and source control. Stop with Ctrl+C. All credentials and the database are disposable. Start over after editing the authorized device or identity to restore admission.
+
+## File workspace
+
+Use a build of DN7 Server with `--transfer-dir` support. The following command adds an independently authenticated role with an HTTPS data endpoint, an isolated SSH signer and a single approved local OpenSSH account. Run on a trusted machine under an unprivileged account with `sftp-server` installed.
+
+```sh
+python3 -B tools/lab/integrated.py --check --files --server ../DN7-Server/target/debug/dn7-server
+```
+
+The [file checks](file_lab.py) compare empty files, a 65,537-byte file and a file larger than 4 MiB. They also cover names in Chinese, literal percent escapes, concurrent creation of the same name, ticket replay, a wrong origin, symlinks, interrupted uploads, explicit cancellation and logout. One upload pauses while a PTY is created and closed. Traffic counters are verified separately for each role. Add `--long-run` to keep an upload alive for over a minute, verify renewals and reject a different unused ticket after expiration.
+
+For manual testing, omit `--check`. The additional file ports are 17445, 18445 and 19091. The test directory includes `transfer.der`, `transfer-ca.der` and an additional `transfer_origin` in `account.json`. Trust the certificates only in a disposable browser profile. No service on a public address is involved.
+
+The forced command accepts the fixed terminal test program and a restricted set of OpenSSH SFTP requests. The initial directory is private and temporary. The OpenSSH `-d` option sets the starting path and provides no filesystem sandbox. Keep the ephemeral credentials private. Deployments must enforce confinement at the target and prevent untrusted changes to the namespace.
+
+An interrupted upload may leave a hidden staging entry named `.dn7-upload-<task UUID>-<nonce>`. The task prefix helps identify an orphan. A matching name alone never authorizes deletion. No reconnection or background cleanup occurs after revocation. Only this disposable fixture removes its private tree on shutdown.

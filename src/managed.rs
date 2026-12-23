@@ -24,6 +24,8 @@ use std::{
     sync::Arc,
 };
 use tokio::net::UnixStream;
+mod files;
+pub(crate) use files::FileNode;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -98,6 +100,9 @@ fn protected_file(dir: &Path, name: &str, uid: u32) -> Result<()> {
 
 impl LocalNode {
     pub fn load(dir: &Path) -> Result<(Settings, Self)> {
+        Self::load_role(dir, false)
+    }
+    fn load_role(dir: &Path, files: bool) -> Result<(Settings, Self)> {
         let meta = dir.symlink_metadata()?;
         let uid = meta.uid();
         if !meta.is_dir()
@@ -106,6 +111,12 @@ impl LocalNode {
             || uid == 0
         {
             return Err("private node directory required".into());
+        }
+        if files {
+            protected_file(dir, "files.json", uid)?;
+        } else if !matches!(dir.join("files.json").symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+        {
+            return Err("separate file role required".into());
         }
         protected_file(dir, "node.json", uid)?;
         let settings = Settings::read(dir)?;
@@ -137,6 +148,8 @@ impl LocalNode {
             "control.key",
             "api.key",
             "relay.json",
+            "transfer.json",
+            "control.der",
             "account.json",
         ] {
             match dir.join(name).symlink_metadata() {
@@ -240,7 +253,15 @@ impl Policy for LocalNode {
         Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, port.get())))
     }
     async fn identity(&self, grant: &Accepted) -> std::result::Result<Login, ErrorCode> {
-        let entry = self.entry(grant)?;
+        self.login(self.entry(grant)?).await
+    }
+    async fn observe(&self, _: &Accepted, _: &ObservedKey) {
+        // This provisioned deployment has no online key enrollment path.
+    }
+}
+
+impl LocalNode {
+    async fn login(&self, entry: &Entry) -> std::result::Result<Login, ErrorCode> {
         let signer = self
             .socket
             .symlink_metadata()
@@ -270,8 +291,5 @@ impl Policy for LocalNode {
                 stream,
             },
         })
-    }
-    async fn observe(&self, _: &Accepted, _: &ObservedKey) {
-        // This provisioned deployment has no online key enrollment path.
     }
 }

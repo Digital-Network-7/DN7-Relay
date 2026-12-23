@@ -4,9 +4,15 @@ use std::{env, path::PathBuf, process::ExitCode};
 async fn command() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let (Some(mode), Some(dir), None) = (args.next(), args.next(), args.next()) else {
-        return Err("usage: dn7-relay --check|--standby|--local <configuration-directory>".into());
+        return Err(
+            "usage: dn7-relay --check|--standby|--local|--local-files <configuration-directory>"
+                .into(),
+        );
     };
     let dir = PathBuf::from(dir);
+    if mode == "--local-files" {
+        return dn7_relay::files::run(&dir).await;
+    }
     if mode == "--local" {
         let (settings, target) = LocalNode::load(&dir)?;
         let identity = Identity::load(&dir)?;
@@ -29,7 +35,7 @@ async fn command() -> Result<()> {
 async fn main() -> ExitCode {
     if command().await.is_err() {
         eprintln!(
-            "Startup refused. Check settings, TLS identity and mode (--check, --standby or --local)."
+            "Startup refused. Check settings, TLS identity and mode (--check, --standby, --local or --local-files)."
         );
         return ExitCode::FAILURE;
     }

@@ -3,7 +3,7 @@ mod drain;
 use crate::{
     Result,
     config::Settings,
-    control::{self, Channel},
+    control::{self, Channel, Link, Role, Terminal},
     session::{self, Target},
     tls::Identity,
     usage::LocalBooks,
@@ -19,12 +19,12 @@ use tokio::{
     time::timeout,
 };
 
-fn ready(link: &watch::Receiver<Option<Channel>>) -> bool {
-    link.borrow().as_ref().is_some_and(Channel::alive)
+fn ready<R: Role>(link: &watch::Receiver<Option<Link<R>>>) -> bool {
+    link.borrow().as_ref().is_some_and(Link::alive)
 }
 
-fn probes(
-    link: watch::Receiver<Option<Channel>>,
+fn probes<R: Role>(
+    link: watch::Receiver<Option<Link<R>>>,
     slots: Arc<Semaphore>,
     limit: usize,
     drain: Drain,
@@ -51,9 +51,10 @@ fn probes(
                 use axum::response::IntoResponse;
                 use std::fmt::Write;
                 let mut metrics = format!(
-                    "dn7_control_connected {}\ndn7_draining {}\ndn7_terminal_slots_used {}\n",
+                    "dn7_control_connected {}\ndn7_draining {}\n{} {}\n",
                     u8::from(ready(&link)),
                     u8::from(drain.is_draining()),
+                    R::SLOT_METRIC,
                     limit - slots.available_permits()
                 );
                 if let Some(books) = books {
@@ -83,7 +84,7 @@ fn probes(
 /// Standby exposes only private health probes without an admission policy.
 pub async fn standby(settings: Settings) -> Result<()> {
     settings.validate()?;
-    let (_, rx) = watch::channel(None);
+    let (_, rx) = watch::channel(None::<Channel>);
     let app = probes(
         rx,
         Arc::new(Semaphore::new(settings.max_sessions)),
@@ -104,11 +105,72 @@ pub async fn run<T: Target>(
     target: T,
     books: LocalBooks,
 ) -> Result<()> {
+    run_service(settings, identity, TerminalService(target), books).await
+}
+
+pub(crate) type Transport = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+pub(crate) struct Context<R: Role> {
+    pub(crate) link: Link<R>,
+    pub(crate) drain: Drain,
+    pub(crate) books: LocalBooks,
+    pub(crate) expected: String,
+    pub(crate) origin: String,
+}
+
+pub(crate) trait Service: Clone + Send + Sync + 'static {
+    type Control: Role;
+    fn serve(self, io: Transport, ctx: Context<Self::Control>) -> impl Future<Output = ()> + Send;
+}
+
+#[derive(Clone)]
+struct TerminalService<T>(T);
+impl<T: Target> Service for TerminalService<T> {
+    type Control = Terminal;
+    async fn serve(self, io: Transport, ctx: Context<Terminal>) {
+        let Context {
+            link,
+            drain,
+            books,
+            expected,
+            origin,
+        } = ctx;
+        let socket = tokio::select! {
+            biased;
+            _=drain.started()=>return,
+            _=link.closed()=>return,
+            s=ws::accept(io,&expected,ws::TERMINAL_PATH,Some(&origin))=>s,
+        };
+        if let Ok(socket) = socket
+            && link.alive()
+        {
+            session::serve(socket, link, self.0, drain, books).await
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) async fn run_service<S: Service>(
+    settings: Settings,
+    identity: Identity,
+    service: S,
+    books: LocalBooks,
+) -> Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let drain = Drain::default();
-    let relay = run_with_drain(settings, identity, target, drain.clone(), books);
+    settings.validate()?;
+    let public = TcpListener::bind(settings.terminal).await?;
+    let admin = TcpListener::bind(settings.admin).await?;
+    let relay = serve_bound(
+        settings,
+        identity,
+        service,
+        drain.clone(),
+        books,
+        public,
+        admin,
+    );
     tokio::pin!(relay);
     for grace in [Drain::MAX_GRACE, Duration::ZERO] {
         tokio::select! {
@@ -145,12 +207,33 @@ pub async fn run_bound<T: Target>(
     public: TcpListener,
     admin: TcpListener,
 ) -> Result<()> {
+    serve_bound(
+        settings,
+        identity,
+        TerminalService(target),
+        drain,
+        books,
+        public,
+        admin,
+    )
+    .await
+}
+
+async fn serve_bound<S: Service>(
+    settings: Settings,
+    identity: Identity,
+    service: S,
+    drain: Drain,
+    books: LocalBooks,
+    public: TcpListener,
+    admin: TcpListener,
+) -> Result<()> {
     settings.validate()?;
     if public.local_addr()? != settings.terminal || admin.local_addr()? != settings.admin {
         return Err("listener differs from node settings".into());
     }
     let slots = Arc::new(Semaphore::new(settings.max_sessions));
-    let (links, current) = watch::channel(None);
+    let (links, current) = watch::channel(None::<Link<S::Control>>);
     let app = probes(
         current.clone(),
         slots.clone(),
@@ -173,7 +256,7 @@ pub async fn run_bound<T: Target>(
                 }
                 next = public.accept() => {
                     let (tcp, _) = next?;
-                    let Some(channel) = current.borrow().clone().filter(Channel::alive) else {
+                    let Some(channel) = current.borrow().clone().filter(Link::alive) else {
                         continue;
                     };
                     let Ok(permit) = slots.clone().try_acquire_owned() else {
@@ -183,22 +266,18 @@ pub async fn run_bound<T: Target>(
                     let tls = identity.terminal.clone();
                     let expected = settings.terminal.to_string();
                     let origin = settings.web_origin.clone();
-                    let adapter = target.clone();
+                    let adapter = service.clone();
                     let books=books.clone();
                     tasks.spawn(async move {
                         let _slot = permit;
-                        let upgrade = async {
-                            let io = timeout(Duration::from_secs(5), tls.accept(tcp)).await.ok()?.ok()?;
-                            ws::accept(io, &expected, ws::TERMINAL_PATH, Some(&origin)).await.ok()
-                        };
-                        let Some(socket) = (tokio::select! {
+                        let transport = tokio::select! {
                             biased;
-                            _ = drain.started() => None,
-                            _ = channel.closed() => None,
-                            socket = upgrade => socket,
-                        }) else { return };
-                        if channel.alive() {
-                            session::serve(socket, channel, adapter,drain,books).await
+                            _ = drain.started() => return,
+                            _ = channel.closed() => return,
+                            v = timeout(Duration::from_secs(5),tls.accept(tcp)) => v,
+                        };
+                        if let Ok(Ok(io))=transport && channel.alive() {
+                            adapter.serve(io,Context{link:channel,drain,books,expected,origin}).await;
                         }
                     });
                 }

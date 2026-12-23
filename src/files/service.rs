@@ -1,0 +1,225 @@
+//! A single transfer owner binds a control generation, an HTTPS exchange,
+//! an independent SSH connection and an accounting task.
+use super::{
+    Fault, Outcome,
+    authority::{Authority, Files, Progress},
+    http::{Action, Exchange},
+    sftp::{FileSession, Publication, Upload},
+};
+use crate::{
+    control::RPC_TIMEOUT,
+    managed::FileNode,
+    runtime::{self, Context, Service, Transport},
+    tls::Identity,
+    usage::{Direction, LocalBooks, Task},
+};
+use dn7_protocol::transfer::v1::{self as wire, Operation, Phase};
+use std::{path::Path, time::Duration};
+use tokio::{
+    task::yield_now,
+    time::{Instant, timeout, timeout_at},
+};
+
+pub async fn run(directory: &Path) -> crate::Result<()> {
+    let (settings, policy) = FileNode::load(directory)?;
+    let identity = Identity::load(directory)?;
+    policy.node.claim()?;
+    let books = LocalBooks::new(policy.node.instance())?;
+    runtime::run_service(settings, identity, policy, books).await
+}
+
+impl Service for FileNode {
+    type Control = Files;
+    async fn serve(self, io: Transport, ctx: Context<Files>) {
+        let mut web = Exchange::new(io, ctx.origin.clone());
+        let result = exchange(&self, &ctx, &mut web).await;
+        let _ = timeout(RPC_TIMEOUT, web.finish(result)).await;
+    }
+}
+
+async fn exchange(
+    policy: &FileNode,
+    ctx: &Context<Files>,
+    web: &mut Exchange<Transport>,
+) -> Outcome<()> {
+    let opening = async {
+        let action = timeout(RPC_TIMEOUT, web.request(&ctx.expected))
+            .await
+            .map_err(|_| Fault::Invalid)??;
+        match action {
+            Action::Options => {
+                web.options().await?;
+                Ok::<_, Fault>(None)
+            }
+            Action::Transfer { request, length } => {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                let (control, progress) = Authority::redeem(&ctx.link, request).await?;
+                Ok(Some((control, progress, length, deadline)))
+            }
+        }
+    };
+    let Some((control, mut progress, length, deadline)) = tokio::select! {
+        biased;
+        _=ctx.drain.started()=>return Err(Fault::Unavailable),
+        _=ctx.link.closed()=>return Err(Fault::Unavailable),
+        v=opening=>v,
+    }?
+    else {
+        return Ok(());
+    };
+    let result = control
+        .guard(
+            &ctx.drain,
+            transfer(policy, ctx, web, &mut progress, length, deadline),
+        )
+        .await;
+    if result.is_err() && ctx.link.alive() {
+        progress.stop().await;
+    }
+    result
+}
+
+async fn transfer(
+    policy: &FileNode,
+    ctx: &Context<Files>,
+    web: &mut Exchange<Transport>,
+    log: &mut Progress,
+    length: Option<u64>,
+    deadline: Instant,
+) -> Outcome<()> {
+    let bound = policy.bind(&log.grant).ok_or(Fault::Denied)?;
+    let operation = log.grant.operation;
+    if operation == Operation::Upload && length != Some(log.grant.max_bytes.get()) {
+        return Err(Fault::Denied);
+    }
+    let mut task = ctx.books.begin(
+        &log.grant.budget_ref,
+        *log.grant.transfer_id.value().as_uuid(),
+    )?;
+    log.record(Phase::Streaming).await?;
+    // Re-enter the owner's select loop after each authority transition.
+    yield_now().await;
+    let setup = async {
+        let connection = bound.connect().await.map_err(|_| Fault::Failed)?;
+        yield_now().await;
+        let stream = connection.sftp().await.map_err(|_| Fault::Failed)?;
+        let files = FileSession::new(stream, bound.root, log.grant.clone()).await?;
+        Ok::<_, Fault>((connection, files))
+    };
+    let (_connection, files) = timeout_at(deadline, setup)
+        .await
+        .map_err(|_| Fault::Failed)??;
+    yield_now().await;
+    if Instant::now() >= deadline {
+        return Err(Fault::Failed);
+    }
+    match operation {
+        Operation::List => {
+            let listing = timeout(Duration::from_secs(30), files.list())
+                .await
+                .map_err(|_| Fault::Failed)??;
+            let data = wire::encode(&listing).map_err(|_| Fault::Failed)?;
+            yield_now().await;
+            web.json(log.grant.transfer_id, &data).await?;
+            log.record(Phase::Succeeded).await?;
+        }
+        Operation::Download => download(files, web, log, &mut task).await?,
+        Operation::Upload => upload(files, web, log, &mut task).await?,
+    }
+    Ok(())
+}
+
+async fn download(
+    files: FileSession,
+    web: &mut Exchange<Transport>,
+    log: &mut Progress,
+    task: &mut Task,
+) -> Outcome<()> {
+    let mut file = files.download().await?;
+    let size = file.size();
+    if size == 0 {
+        file.finish().await?;
+        yield_now().await;
+        web.download(log.grant.transfer_id, 0).await?;
+    } else {
+        web.download(log.grant.transfer_id, size).await?;
+        loop {
+            yield_now().await;
+            let block = file.read(file.block_limit()).await?;
+            let n = block.len();
+            if log.confirmed + n as u64 == size {
+                file.finish().await?;
+                send_block(web, task, &block).await?;
+                log.confirmed += n as u64;
+                break;
+            }
+            send_block(web, task, &block).await?;
+            log.confirmed += n as u64;
+            log.checkpoint().await?;
+        }
+    }
+    log.record(Phase::Succeeded).await?;
+    Ok(())
+}
+
+async fn send_block(web: &mut Exchange<Transport>, task: &mut Task, data: &[u8]) -> Outcome<()> {
+    let mut charge = task.reserve(Direction::Download, data.len(), false)?;
+    yield_now().await;
+    charge.start()?;
+    web.send(data).await?;
+    charge.confirm_all()?;
+    Ok(())
+}
+
+async fn stage(
+    file: &mut Upload,
+    web: &mut Exchange<Transport>,
+    log: &mut Progress,
+    task: &mut Task,
+) -> Outcome<()> {
+    let total = log.grant.max_bytes.get();
+    while log.confirmed < total {
+        let n = (total - log.confirmed).min(file.block_limit() as u64) as usize;
+        let data = web.block(n).await?;
+        let mut charge = task.reserve(Direction::Upload, n, false)?;
+        yield_now().await;
+        charge.start()?;
+        file.write(data).await?;
+        charge.confirm_all()?;
+        log.confirmed += n as u64;
+        log.checkpoint().await?;
+    }
+    yield_now().await;
+    file.stage().await?;
+    Ok(())
+}
+
+async fn upload(
+    files: FileSession,
+    web: &mut Exchange<Transport>,
+    log: &mut Progress,
+    task: &mut Task,
+) -> Outcome<()> {
+    // A lost OPEN can leave a private staging entry, even before the first write.
+    let mut file = files.upload_tracked(&mut log.cleanup).await?;
+    if let Err(fault) = stage(&mut file, web, log, task).await {
+        if fault == Fault::Failed {
+            log.cleanup_if_authorized(file.cleanup()).await;
+        }
+        return Err(fault);
+    }
+    let ack = log.record(Phase::Committing).await?;
+    yield_now().await;
+    let publication = file.publish(&ack).await?;
+    let phase = match publication {
+        Publication::Published => Phase::Succeeded,
+        Publication::Refused => Phase::Failed,
+        Publication::Uncertain => Phase::Uncertain,
+    };
+    if phase != Phase::Uncertain {
+        log.cleanup_if_authorized(file.cleanup()).await;
+    }
+    log.record(phase).await?;
+    let status = wire::encode(&log.status()).map_err(|_| Fault::Failed)?;
+    web.json(log.grant.transfer_id, &status).await
+}

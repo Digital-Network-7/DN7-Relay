@@ -47,6 +47,7 @@ repository = "https://github.com/Digital-Network-7/DN7-Relay"
 workspace = true
 
 [dependencies]
+httparse = "1.10"
 russh-sftp = { version = "4.0.0", features = ["raw-string"] }
 base64 = "0.22"
 bytes = "1"

@@ -65,17 +65,26 @@ Blocks are limited to 32 KiB and lower advertised server limits. Uploads use an 
 
 ## Production binary
 
-Build only the production package with `cargo build --frozen --release -p dn7-relay --bin dn7-relay`. All three modes refuse startup if the [node settings](src/config.rs) or required [TLS material](src/tls.rs) are missing or invalid.
+Build only the production package with `cargo build --frozen --release -p dn7-relay --bin dn7-relay`. All modes refuse startup if the [node settings](src/config.rs) or required [TLS material](src/tls.rs) are missing or invalid.
 
 | Command | Behavior |
 | --- | --- |
 | `dn7-relay --check <dir>` | Load settings and identities, then exit without opening listeners. |
 | `dn7-relay --standby <dir>` | Serve HTTP probes on the configured loopback admin address. `/livez` returns 200, `/readyz` stays at 503 and `/metrics` exposes control connectivity and occupied slots. |
 | `dn7-relay --local <dir>` | Accept pinned loopback sessions after a single-boot claim, private signer checks and a successful control connection. |
+| `dn7-relay --local-files <dir>` | Serve HTTPS file requests on an independent, loopback-only instance and a separately authenticated Transfer V1 control stream. |
 
-The directory must contain `node.json`, `terminal.der`, `terminal.key`, `instance.der`, `instance.key` and `control-ca.der`. Certificates use DER and private keys use PKCS#8 DER. Only `--local` admits sessions. For an isolated end-to-end run, see [the workspace test](tools/lab/README.md#real-server-and-openssh). Keep test tools and temporary credentials out of production deployments.
+The directory must contain `node.json`, `terminal.der`, `terminal.key`, `instance.der`, `instance.key` and `control-ca.der`. Certificates use DER and private keys use PKCS#8 DER. Only `--local` admits interactive sessions. The file role requires its own directory, instance, certificate authorities and signer. For an isolated end-to-end run, see [the workspace test](tools/lab/README.md#real-server-and-openssh). Keep test tools and temporary credentials out of production deployments.
 
 The local node also requires `instance.id`, `admission.json` and a dedicated `signer.sock` in a private directory owned by the unprivileged service user. The [provisioning example](tools/lab/integrated.py) creates separate directories for Server, Relay and browser. Each admitted target binds a device and version, identity reference, local port, login name, Ed25519 host fingerprint, user public key and budget reference. The SSH adapter contacts the signer only after authenticating the server. No fallback to the user's SSH agent is permitted. This is a single-machine integration mode. It requires trusted local provisioning and a fresh enrollment after a restart. Dynamic registration, user key delivery and public destinations remain separate work.
+
+## Transfer role
+
+The [file service](src/files/service.rs) checks the destination, origin, request path, method, bearer ticket and exact upload length. It uses a new HTTPS connection per request, rejects account cookies, ranges, compressed or chunked content and accepts only the configured origin. Directory names and file content never enter the request URL. The shared listener code reuses the `terminal` setting and certificate file names for the dedicated HTTPS endpoint.
+
+A private `files.json` supplements `admission.json` with a one-to-one device mapping, identity version, approved absolute starting directory, directory reference, allowed operations and maximum content bytes. The [local provisioning example](tools/lab/file_lab.py) creates the paired Server and Relay files in one run. The terminal role refuses any directory containing file policy. The Relay reports the initial streaming state before SSH login. It checks the authenticated, matching acknowledgment of each progress update, including the full byte count before publishing. An expired lease, closed control generation, revocation or lost report acknowledgment fences further file traffic. A lost acknowledgment after commit intent can leave the outcome uncertain.
+
+The file role exposes `dn7_file_slots_used` and the same directional payload counters on its own private metrics endpoint. Upload counts acknowledged SFTP writes. Download counts completed client transport writes. A conflict can prevent publication after content was transferred. Closing a PTY leaves an independently authorized transfer running. Use [the file test](tools/lab/README.md#file-workspace) to verify these behaviors. This local setup has independent per-process counters. Cross-role allocation and durable billing remain separate work.
 
 ## Related projects
 

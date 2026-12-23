@@ -65,17 +65,26 @@ cargo test --frozen -p dn7-relay-lab --test processes
 
 ## 生产程序
 
-执行 `cargo build --frozen --release -p dn7-relay --bin dn7-relay` 单独编译生产程序。当前提供三种模式。缺少[节点配置](src/config.rs)或所需的 [TLS 身份材料](src/tls.rs)，或加载校验失败时，三种模式均拒绝启动。
+执行 `cargo build --frozen --release -p dn7-relay --bin dn7-relay` 单独编译生产程序。当前提供四种模式。缺少[节点配置](src/config.rs)或所需的 [TLS 身份材料](src/tls.rs)，或加载校验失败时，所有模式均拒绝启动。
 
 | 命令 | 行为 |
 | --- | --- |
 | `dn7-relay --check <dir>` | 加载配置和身份材料后退出，不监听端口。 |
 | `dn7-relay --standby <dir>` | 仅在配置的本机回环管理地址提供 HTTP 探针。`/livez` 返回 200，`/readyz` 始终返回 503，`/metrics` 提供控制连接状态和已占用的会话槽位数。 |
 | `dn7-relay --local <dir>` | 领取一次性启动身份、检查独立签名器并完成控制连接后，接收已核准的本地 SSH 会话。 |
+| `dn7-relay --local-files <dir>` | 在独立回环实例上处理 HTTPS 文件请求，通过单独认证的 Transfer V1 控制连接核验授权。 |
 
-目录中需要 `node.json`、`terminal.der`、`terminal.key`、`instance.der`、`instance.key` 和 `control-ca.der`。证书使用 DER，私钥使用 PKCS#8 DER。仅 `--local` 接收会话。可按[完整工作台测试](tools/lab/README.zh-CN.md#真实-server-与-openssh)进行隔离联调。生产部署请排除测试工具和测试凭据。
+目录中需要 `node.json`、`terminal.der`、`terminal.key`、`instance.der`、`instance.key` 和 `control-ca.der`。证书使用 DER，私钥使用 PKCS#8 DER。仅 `--local` 接收交互会话。文件角色使用独立的目录、实例、证书颁发机构及签名器。可按[完整工作台测试](tools/lab/README.zh-CN.md#真实-server-与-openssh)进行隔离联调。生产部署请排除测试工具和测试凭据。
 
 本地节点还需 `instance.id`、`admission.json` 和专用的 `signer.sock`。目录由非特权服务账户独占。[配置示例](tools/lab/integrated.py)为 Server、Relay 和浏览器生成彼此独立的目录。每条授权绑定设备及版本、身份引用、本机端口、用户名、Ed25519 主机指纹、用户公钥和预算引用。SSH 适配器确认主机身份后才联系签名器，禁止回退到用户自己的 SSH 代理。此模式适用于可信预配置的单机联调，进程重启后须重新登记。动态注册、用户凭据交付和公网主机接入仍需单独开发。
+
+## 文件角色
+
+[文件服务](src/files/service.rs)核对目标、来源、路径、方法、独立票据和上传的确切长度。每次请求单独建立 HTTPS 连接，拒绝账号 Cookie、范围请求、压缩和分块编码的请求体。只接受配置指定的浏览器来源。文件名、目录名及内容均不进入请求网址。共用的监听程序沿用 `terminal` 配置项和证书文件名，在文件角色中用于独立 HTTPS 入口。
+
+私有的 `files.json` 和 `admission.json` 内的设备一一对应，额外限定身份版本、获准的绝对起始目录、根引用、允许的操作及文件内容字节上限。[本地预配示例](tools/lab/file_lab.py)同次生成配套的 Server 和 Relay 配置。终端角色拒绝包含文件策略的目录。Relay 在 SSH 登录前先确认初始传输状态，逐次核对进度回执，得到完整长度的提交意图确认后才能发布。租约过期、控制连接断开、撤销授权或丢失进度确认均会阻止后续文件读写。提交意图生效后丢失响应可能导致结果待确认。
+
+文件角色在独立的本机指标入口提供 `dn7_file_slots_used` 和分方向的载荷计数。上传按 SFTP 成功确认的写入量计数，下载按成功写入客户端传输层的字节计数。目标文件已存在时，内容可能已经传输但未能发布。关闭终端保留独立授权的文件任务。[文件联调](tools/lab/README.zh-CN.md#文件工作台)覆盖这些场景。本地模式的计数按进程独立维护，跨角色份额与持久计费仍需另行验证。
 
 ## 相关项目
 

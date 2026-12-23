@@ -104,9 +104,6 @@ impl<P: Policy> Target for Ssh<P> {
     type Connection = Authenticated;
     async fn connect(&self, grant: &Accepted) -> Result<Authenticated> {
         let dest = self.0.destination(grant).await?;
-        if dest.port() == 0 || dest.ip().is_unspecified() || dest.ip().is_multicast() {
-            return Err(AuthInvalidGrant);
-        }
         let expected = match &grant.host_key_policy {
             HostKeyPolicy::Unknown {} => None,
             HostKeyPolicy::Pinned {
@@ -117,81 +114,122 @@ impl<P: Policy> Target for Ssh<P> {
                 fingerprint: fingerprint.clone(),
             }),
         };
-        let unknown = expected.is_none();
-        let observed = Arc::new(OnceLock::new());
-        let verifier = Verifier {
-            expected,
-            observed: observed.clone(),
-        };
-        let mut config = client::Config::default();
-        config.window_size = 64 * 1024;
-        config.maximum_packet_size = 32 * 1024;
-        config.channel_buffer_size = 16;
-        config.max_channels = 1;
-        config.keepalive_interval = Some(Duration::from_secs(15));
-        config.keepalive_max = 3;
-        config.nodelay = true;
-        tokio::task::yield_now().await;
-        let tcp = TcpStream::connect(dest)
+        authenticate(dest, expected, self.0.identity(grant), |key| async move {
+            self.0.observe(grant, &key).await
+        })
+        .await
+    }
+}
+
+/// The identity future is never polled until the remote host has met its pin.
+pub(crate) async fn authenticate<F: Future<Output = ()> + Send>(
+    dest: SocketAddr,
+    expected: Option<ObservedKey>,
+    identity: impl Future<Output = Result<Login>> + Send,
+    observe: impl FnOnce(ObservedKey) -> F + Send,
+) -> Result<Authenticated> {
+    if dest.port() == 0 || dest.ip().is_unspecified() || dest.ip().is_multicast() {
+        return Err(AuthInvalidGrant);
+    }
+    let unknown = expected.is_none();
+    let observed = Arc::new(OnceLock::new());
+    let verifier = Verifier {
+        expected,
+        observed: observed.clone(),
+    };
+    let mut config = client::Config::default();
+    config.window_size = 64 * 1024;
+    config.maximum_packet_size = 32 * 1024;
+    config.channel_buffer_size = 16;
+    config.max_channels = 1;
+    config.keepalive_interval = Some(Duration::from_secs(15));
+    config.keepalive_max = 3;
+    config.nodelay = true;
+    tokio::task::yield_now().await;
+    let tcp = TcpStream::connect(dest)
+        .await
+        .map_err(|_| RelayUnavailable)?;
+    tcp.set_nodelay(true).map_err(|_| RelayUnavailable)?;
+    let raw = tcp.into_std().map_err(|_| RelayUnavailable)?;
+    let guard = Lifetime(raw.try_clone().map_err(|_| RelayUnavailable)?);
+    let tcp = TcpStream::from_std(raw).map_err(|_| RelayUnavailable)?;
+    let mut handle = match client::connect_stream(Arc::new(config), tcp, verifier).await {
+        Ok(handle) => handle,
+        Err(russh::Error::UnknownKey) => {
+            if let Some(key) = observed.get() {
+                observe(key.clone()).await;
+            }
+            return Err(if unknown {
+                SshHostKeyUnknown
+            } else {
+                SshHostKeyChanged
+            });
+        }
+        Err(_) => return Err(RelayUnavailable),
+    };
+    if unknown || observed.get().is_none() {
+        return Err(SshHostKeyUnknown);
+    }
+    // Yield to the owner so a queued revoke, timeout or client close can
+    // preempt each authorization-sensitive step.
+    tokio::task::yield_now().await;
+    let Login { username, method } = identity.await?;
+    if username.is_empty() || username.len() > 256 || username.chars().any(char::is_control) {
+        return Err(AuthInvalidGrant);
+    }
+    tokio::task::yield_now().await;
+    let auth = match method {
+        Method::Key(key) => {
+            handle
+                .authenticate_publickey(username, PrivateKeyWithHashAlg::new(key, None))
+                .await
+        }
+        #[cfg(unix)]
+        Method::Signer { key, stream } => {
+            let mut signer = russh::keys::agent::client::AgentClient::connect(stream);
+            handle
+                .authenticate_publickey_with(username, (*key).clone(), None, &mut signer)
+                .await
+                .map_err(|_| russh::Error::SendError)
+        }
+        Method::Password(password) => {
+            handle
+                .authenticate_password(username, password.as_str())
+                .await
+        }
+    }
+    .map_err(|_| SshAuthenticationFailed)?;
+    if !auth.success() {
+        return Err(SshAuthenticationFailed);
+    }
+    Ok(Authenticated {
+        handle,
+        _lifetime: guard,
+    })
+}
+impl Authenticated {
+    /// Keep this connection alive in the task owner. Dropping it must interrupt
+    /// pending SFTP operations even if a background packet reader holds the channel.
+    pub(crate) async fn sftp(
+        &self,
+    ) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static + use<>>
+    {
+        let mut channel = self
+            .handle
+            .channel_open_session()
             .await
             .map_err(|_| RelayUnavailable)?;
-        tcp.set_nodelay(true).map_err(|_| RelayUnavailable)?;
-        let raw = tcp.into_std().map_err(|_| RelayUnavailable)?;
-        let guard = Lifetime(raw.try_clone().map_err(|_| RelayUnavailable)?);
-        let tcp = TcpStream::from_std(raw).map_err(|_| RelayUnavailable)?;
-        let mut handle = match client::connect_stream(Arc::new(config), tcp, verifier).await {
-            Ok(handle) => handle,
-            Err(russh::Error::UnknownKey) => {
-                if let Some(key) = observed.get() {
-                    self.0.observe(grant, key).await;
-                }
-                return Err(if unknown {
-                    SshHostKeyUnknown
-                } else {
-                    SshHostKeyChanged
-                });
-            }
-            Err(_) => return Err(RelayUnavailable),
-        };
-        if unknown || observed.get().is_none() {
-            return Err(SshHostKeyUnknown);
-        }
-        // Yield to the owner so a queued revoke, timeout or client close can
-        // preempt each authorization-sensitive step.
-        tokio::task::yield_now().await;
-        let Login { username, method } = self.0.identity(grant).await?;
-        if username.is_empty() || username.len() > 256 || username.chars().any(char::is_control) {
-            return Err(AuthInvalidGrant);
-        }
-        tokio::task::yield_now().await;
-        let auth = match method {
-            Method::Key(key) => {
-                handle
-                    .authenticate_publickey(username, PrivateKeyWithHashAlg::new(key, None))
-                    .await
-            }
-            #[cfg(unix)]
-            Method::Signer { key, stream } => {
-                let mut signer = russh::keys::agent::client::AgentClient::connect(stream);
-                handle
-                    .authenticate_publickey_with(username, (*key).clone(), None, &mut signer)
-                    .await
-                    .map_err(|_| russh::Error::SendError)
-            }
-            Method::Password(password) => {
-                handle
-                    .authenticate_password(username, password.as_str())
-                    .await
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(|_| RelayUnavailable)?;
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Success) => return Ok(channel.into_stream()),
+                Some(ChannelMsg::WindowAdjusted { .. }) => continue,
+                _ => return Err(RelayUnavailable),
             }
         }
-        .map_err(|_| SshAuthenticationFailed)?;
-        if !auth.success() {
-            return Err(SshAuthenticationFailed);
-        }
-        Ok(Authenticated {
-            handle,
-            _lifetime: guard,
-        })
     }
 }
 

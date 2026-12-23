@@ -55,6 +55,15 @@ fn entry_name(raw: &[u8]) -> Result<Option<Path>> {
     }
     Ok(Some(path))
 }
+pub(crate) fn valid_root(expected: &str) -> bool {
+    expected.starts_with('/')
+        && expected.len() <= 2048
+        && !expected.chars().any(char::is_control)
+        && (expected == "/"
+            || !expected[1..]
+                .split('/')
+                .any(|s| matches!(s, "" | "." | "..")))
+}
 struct Remote {
     io: RawSftpSession,
     base: String,
@@ -68,14 +77,7 @@ impl Remote {
         stream: S,
         expected: &str,
     ) -> Result<Self> {
-        if !expected.starts_with('/')
-            || expected.len() > 2048
-            || expected.chars().any(char::is_control)
-            || (expected != "/"
-                && expected[1..]
-                    .split('/')
-                    .any(|s| matches!(s, "" | "." | "..")))
-        {
+        if !valid_root(expected) {
             return Err(FileError::Denied);
         }
         let config = Config {
@@ -263,6 +265,10 @@ impl FileSession {
         Ok(file)
     }
     pub async fn upload(self) -> Result<Upload> {
+        let mut attempted = false;
+        self.upload_tracked(&mut attempted).await
+    }
+    pub(super) async fn upload_tracked(self, attempted: &mut bool) -> Result<Upload> {
         let Self { remote, grant } = self;
         if grant.operation != Operation::Upload {
             return Err(FileError::Denied);
@@ -272,12 +278,19 @@ impl FileSession {
         }
         let target = remote.resolve(&grant.path, false).await?;
         let (parent, _) = target.rsplit_once('/').ok_or(FileError::UnsafeEntry)?;
-        let temp = Remote::child(parent, &format!("{PRIVATE_PREFIX}{}", Uuid::new_v4()));
+        // A stopped task can be correlated without logging its path. The
+        // suffix is independent of the public task ID. Neither name nor
+        // task ID is authority to remove a file after losing this handle.
+        let temp = Remote::child(
+            parent,
+            &format!("{PRIVATE_PREFIX}{}-{}", grant.transfer_id, Uuid::new_v4()),
+        );
         let attrs = FileAttributes {
             permissions: Some(0o600),
             ..Default::default()
         };
         let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+        *attempted = true;
         let handle = remote.io.open(temp.as_str(), flags, attrs).await?.handle;
         Ok(Upload {
             remote,

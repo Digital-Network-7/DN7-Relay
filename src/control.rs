@@ -17,25 +17,63 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message;
 
-type Reply = oneshot::Sender<Down>;
-struct Request {
+pub(crate) type Waiters<D = Down> = HashMap<RequestId, oneshot::Sender<D>>;
+
+/// Each role owns its wire codec, pending table and revocation stream.
+/// There is no generic path or public untyped dispatch entry point.
+pub(crate) trait Role: Clone + Send + Sync + 'static {
+    type Response: Send + 'static;
+    type Event: Clone + Send + 'static;
+    const PATH: &'static str;
+    const SLOT_METRIC: &'static str;
+    fn receive(
+        data: &[u8],
+        pending: &mut Waiters<Self::Response>,
+        events: &broadcast::Sender<Self::Event>,
+    ) -> Result<()>;
+}
+#[derive(Clone)]
+pub(crate) struct Terminal;
+impl Role for Terminal {
+    type Response = Down;
+    type Event = Revoked;
+    const PATH: &'static str = ws::CONTROL_PATH;
+    const SLOT_METRIC: &'static str = "dn7_terminal_slots_used";
+    fn receive(
+        data: &[u8],
+        pending: &mut Waiters,
+        events: &broadcast::Sender<Revoked>,
+    ) -> Result<()> {
+        dispatch(control::decode_server(data)?, pending, events)
+    }
+}
+pub(crate) type Channel = Link<Terminal>;
+struct Request<D> {
     deadline: Instant,
     id: RequestId,
     data: Vec<u8>,
-    reply: Reply,
+    reply: oneshot::Sender<D>,
 }
 
-#[derive(Clone)]
-pub(crate) struct Channel {
-    tx: mpsc::Sender<Request>,
-    events: broadcast::Sender<Revoked>,
+impl<R: Role> Clone for Link<R> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            events: self.events.clone(),
+        }
+    }
+}
+
+pub(crate) struct Link<R: Role> {
+    tx: mpsc::Sender<Request<R::Response>>,
+    events: broadcast::Sender<R::Event>,
 }
 
 const LIMIT: usize = 256;
 pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
-impl Channel {
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Revoked> {
+impl<R: Role> Link<R> {
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<R::Event> {
         self.events.subscribe()
     }
     pub(crate) async fn closed(&self) {
@@ -44,15 +82,13 @@ impl Channel {
     pub(crate) fn alive(&self) -> bool {
         !self.tx.is_closed()
     }
-    pub(crate) async fn request(&self, msg: Up) -> std::result::Result<Down, ErrorCode> {
-        let id = match &msg {
-            Up::Redeem(v) => v.request_id,
-            Up::Progress(v) => v.request_id,
-            Up::Renew(v) => v.request_id,
-        };
+    pub(crate) async fn rpc(
+        &self,
+        id: RequestId,
+        data: Vec<u8>,
+    ) -> std::result::Result<R::Response, ErrorCode> {
         let deadline = Instant::now() + RPC_TIMEOUT;
         let (reply, rx) = oneshot::channel();
-        let data = control::encode_relay(&msg).map_err(|_| ErrorCode::ProtocolInvalidState)?;
         self.tx
             .try_send(Request {
                 deadline,
@@ -69,7 +105,19 @@ impl Channel {
         if Instant::now() >= deadline || !self.alive() {
             return Err(ErrorCode::RelayUnavailable);
         }
-        match response {
+        Ok(response)
+    }
+}
+
+impl Channel {
+    pub(crate) async fn request(&self, msg: Up) -> std::result::Result<Down, ErrorCode> {
+        let id = match &msg {
+            Up::Redeem(v) => v.request_id,
+            Up::Progress(v) => v.request_id,
+            Up::Renew(v) => v.request_id,
+        };
+        let data = control::encode_relay(&msg).map_err(|_| ErrorCode::ProtocolInvalidState)?;
+        match self.rpc(id, data).await? {
             Down::Error(e) => Err(match e.payload.code() {
                 ErrorCode::Unknown => ErrorCode::RelayUnavailable,
                 code => code,
@@ -79,7 +127,6 @@ impl Channel {
     }
 }
 
-type Waiters = HashMap<RequestId, Reply>;
 fn dispatch(
     message: Down,
     pending: &mut Waiters,
@@ -102,29 +149,28 @@ fn dispatch(
     Ok(())
 }
 
-async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
+async fn drive<S: AsyncRead + AsyncWrite + Unpin, R: Role>(
     sock: ws::Socket<S>,
-    links: &watch::Sender<Option<Channel>>,
+    links: &watch::Sender<Option<Link<R>>>,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::channel(LIMIT);
     let (events, _) = broadcast::channel(LIMIT);
-    links.send_replace(Some(Channel {
+    links.send_replace(Some(Link {
         tx,
         events: events.clone(),
     }));
     // Both halves are owned by this generation. A stalled send must not
     // delay receipt of a revocation or a fatal error. Drop both together.
     let (mut sink, mut stream) = sock.split();
-    let pending = std::sync::Mutex::new(Waiters::new());
+    let pending = std::sync::Mutex::new(Waiters::<R::Response>::new());
     let flush = tokio::sync::Notify::new();
     let read = async {
         loop {
             let frame = timeout(Duration::from_secs(30), stream.next()).await?;
             match frame {
                 Some(Ok(Message::Text(body))) => {
-                    let message = control::decode_server(body.as_bytes())?;
                     let mut table = pending.lock().map_err(|_| "lost control waiters")?;
-                    dispatch(message, &mut table, &events)?;
+                    R::receive(body.as_bytes(), &mut table, &events)?;
                 }
                 Some(Ok(Message::Ping(_))) => flush.notify_one(),
                 Some(Ok(Message::Pong(_))) => {}
@@ -164,19 +210,19 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-pub(crate) async fn supervise(
+pub(crate) async fn supervise<R: Role>(
     addr: SocketAddr,
     tls: TlsConnector,
-    links: watch::Sender<Option<Channel>>,
+    links: watch::Sender<Option<Link<R>>>,
 ) {
     let mut retry = Duration::from_millis(250);
     loop {
         let open = async {
             let stream = TcpStream::connect(addr).await?;
             let stream = tls.connect(addr.ip().into(), stream).await?;
-            let url = format!("wss://{addr}{}", ws::CONTROL_PATH);
+            let url = format!("wss://{addr}{}", R::PATH);
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                ws::connect(stream, &url, None).await?,
+                ws::control(stream, &url, R::PATH).await?,
             )
         };
         if let Ok(Ok(socket)) = timeout(RPC_TIMEOUT, open).await {
@@ -191,6 +237,26 @@ pub(crate) async fn supervise(
         tokio::time::sleep(retry + jitter).await;
         retry = (retry * 2).min(Duration::from_secs(10));
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn test_peer<R: Role>() -> (
+    Link<R>,
+    tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+) {
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let url = format!("wss://authority.example{}", R::PATH);
+    let (local, peer) = tokio::join!(
+        ws::control(a, &url, R::PATH),
+        tokio_tungstenite::accept_async(b)
+    );
+    let (links, mut current) = watch::channel(None::<Link<R>>);
+    tokio::spawn(async move {
+        let _ = drive(local.unwrap(), &links).await;
+    });
+    current.changed().await.unwrap();
+    let link = current.borrow().clone().unwrap();
+    (link, peer.unwrap())
 }
 
 #[cfg(test)]
@@ -315,7 +381,7 @@ mod tests {
         );
         let mut peer = peer.unwrap();
         let (links, mut current) = watch::channel(None);
-        let task = tokio::spawn(async move { drive(client.unwrap(), &links).await });
+        let task = tokio::spawn(async move { drive::<_, Terminal>(client.unwrap(), &links).await });
         current.changed().await.unwrap();
         let link = current.borrow().clone().unwrap();
         let mut events = link.subscribe();

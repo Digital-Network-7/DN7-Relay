@@ -241,3 +241,12 @@ async fn refuse_mismatched_grants_before_dial_or_signer_contact() {
         Err(ErrorCode::SshAuthenticationFailed)
     ));
 }
+
+#[test]
+fn file_credentials_must_not_start_a_terminal_role() {
+    for file in ["files.json", "transfer.json", "control.der"] {
+        let n = Node::new();
+        n.write(file, "forbidden mixed role");
+        n.refused();
+    }
+}

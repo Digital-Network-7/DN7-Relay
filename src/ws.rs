@@ -131,9 +131,32 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     url: &str,
     origin: Option<&str>,
 ) -> Result<Socket<S>, Rejected> {
+    connect_exact(io, url, origin, route(origin)).await
+}
+
+pub(crate) async fn control<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
+    io: S,
+    url: &str,
+    path: &'static str,
+) -> Result<Socket<S>, Rejected> {
+    if !matches!(
+        path,
+        CONTROL_PATH | dn7_protocol::transfer::v1::CONTROL_PATH
+    ) {
+        return Err(Rejected);
+    }
+    connect_exact(io, url, None, path).await
+}
+
+async fn connect_exact<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
+    io: S,
+    url: &str,
+    origin: Option<&str>,
+    path: &str,
+) -> Result<Socket<S>, Rejected> {
     let authority = url
         .strip_prefix("wss://")
-        .and_then(|rest| rest.strip_suffix(route(origin)))
+        .and_then(|rest| rest.strip_suffix(path))
         .ok_or(Rejected)?;
     let addr: http::uri::Authority = authority.parse().map_err(|_| Rejected)?;
     let suffix = authority.strip_prefix(addr.host()).ok_or(Rejected)?;

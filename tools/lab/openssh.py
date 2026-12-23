@@ -83,19 +83,28 @@ def launch(stack, argv, stderr=None):
     return child
 
 
-def ports(web):
+def ports(web, files=False):
     with ExitStack() as stack:
         result = []
-        for port in ([17443, 19090, 18443, 19443, 0] if web else [0] * 5):
+        selected = [17443, 19090, 18443, 19443, 0]
+        if files:
+            selected += [17445, 19091, 18445]
+        for port in (selected if web else [0] * len(selected)):
             listener = stack.enter_context(socket.socket())
+            if port:
+                # Treat a completed previous test's TIME_WAIT like the
+                # actual listeners. Prove exclusivity with listen(), not bind alone.
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listener.bind(("127.0.0.1", port))
+            if port:
+                listener.listen(1)
             result.append(listener.getsockname()[1])
         return result
 
 
-def configure(work, bindir, web):
+def configure(work, bindir, web, files=False):
     root = work / "lab"
-    terminal, admin, control, api, ssh = ports(web)
+    terminal, admin, control, api, ssh, *extra = ports(web, files)
     run([bindir / "lab-init", *(["--web"] if web else []), root])
     cfg = json.loads((root / "node.json").read_text())
     cfg.update(terminal=f"127.0.0.1:{terminal}", admin=f"127.0.0.1:{admin}",
@@ -116,7 +125,11 @@ def configure(work, bindir, web):
     (root / "ssh-target.json").write_text(json.dumps(
         dict(port=ssh, username=user, fingerprint=pin)))
     fixture = work / "terminal.py"
-    fixture.write_text(FIXTURE)
+    program = FIXTURE
+    if files:
+        from file_lab import prepare_target
+        program = prepare_target(work, root, extra) + program
+    fixture.write_text(program)
     config = work / "sshd_config"
     config.write_text(f"""ListenAddress 127.0.0.1
 Port {ssh}
@@ -135,6 +148,7 @@ AuthenticationMethods publickey
 StrictModes yes
 MaxSessions 1
 LoginGraceTime 15
+{"Subsystem sftp internal-sftp" if files else ""}
 ForceCommand {shlex.quote(sys.executable)} -I -S {shlex.quote(str(fixture))}
 LogLevel VERBOSE
 """)
