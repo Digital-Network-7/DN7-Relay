@@ -39,6 +39,7 @@ const CREATE: &[u8] =
 
 struct Rig<T = Simulated> {
     dir: PathBuf,
+    books: dn7_relay::usage::LocalBooks,
     cfg: Settings,
     issuer: Arc<Mutex<Issuer>>,
     tasks: JoinSet<dn7_relay::Result<()>>,
@@ -80,7 +81,10 @@ impl<T: dn7_relay::session::Target> Rig<T> {
         .unwrap();
         let cfg = Settings::read(&dir).unwrap();
         let lab = Lab::load(&dir, ttl, fault).unwrap();
+        let instance =
+            Uuid::parse_str(&std::fs::read_to_string(dir.join("instance.id")).unwrap()).unwrap();
         let mut rig = Self {
+            books: dn7_relay::usage::LocalBooks::new(instance).unwrap(),
             dir,
             cfg,
             issuer: lab.issuer.clone(),
@@ -96,6 +100,7 @@ impl<T: dn7_relay::session::Target> Rig<T> {
             tls::Identity::load(&rig.dir).unwrap(),
             rig.target.clone(),
             rig.drain.clone(),
+            rig.books.clone(),
         ));
         rig.wait_epoch(0).await;
         rig

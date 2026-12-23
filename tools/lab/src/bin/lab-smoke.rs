@@ -152,6 +152,7 @@ async fn check_pty(socket: &mut TerminalSocket) -> Result<()> {
         match socket.next().await {
             Some(Ok(Message::Binary(data))) => {
                 terminal::validate_chunk(&data)?;
+                bytes += data.len() as u64;
             }
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
             Some(Ok(Message::Text(text))) => {
@@ -171,6 +172,7 @@ async fn check_pty(socket: &mut TerminalSocket) -> Result<()> {
             _ => return Err("terminal exited without status".into()),
         }
     }
+    println!("pty.read={bytes}");
     Ok(())
 }
 

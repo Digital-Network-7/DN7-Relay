@@ -13,3 +13,5 @@ pub mod ssh;
 
 #[cfg(unix)]
 pub mod managed;
+
+pub mod usage;

@@ -79,6 +79,7 @@ pub struct LocalNode {
     owner: u32,
     socket: PathBuf,
     signer_id: (u64, u64),
+    instance: uuid::Uuid,
 }
 
 fn protected_file(dir: &Path, name: &str, uid: u32) -> Result<()> {
@@ -154,6 +155,7 @@ impl LocalNode {
         {
             return Err("invalid node registration".into());
         }
+        let instance = uuid::Uuid::parse_str(&provision.instance_id)?;
         let mut entries = HashMap::new();
         for binding in provision.bindings {
             let pin = binding
@@ -199,11 +201,16 @@ impl LocalNode {
             settings,
             Self {
                 entries: Arc::new(entries),
+                instance,
                 owner: uid,
                 socket,
                 signer_id: (signer.dev(), signer.ino()),
             },
         ))
+    }
+
+    pub fn instance(&self) -> uuid::Uuid {
+        self.instance
     }
 
     /// Reserve a provisioned boot once. A new process needs a fresh

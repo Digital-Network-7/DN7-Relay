@@ -51,6 +51,12 @@ A 64 KiB input limit includes queued and outstanding bytes. Adjacent data is com
 
 A remote status, signal or EOF stops new client input and cancels the pending SSH write. Trailing output and a close must arrive within one five-second deadline. Later notifications do not extend it. A signal has no synthetic numeric exit code. Revocation and other authority deadlines still take precedence.
 
+## Measuring terminal traffic
+
+The loopback `/metrics` endpoint exports `dn7_payload_bytes_confirmed_total`, `dn7_payload_bytes_pending` and `dn7_payload_bytes_unknown` by direction. Upload counts terminal payload accepted by the SSH channel writer. Download counts output successfully written to the browser transport. Neither counter proves execution at the remote host or rendering at the client. Headers, resizes, heartbeats, acknowledgments and transport overhead are excluded.
+
+The [ledger](src/usage.rs) reserves each operation against the current instance, allocation, period, task, direction and sequence. A cancelled operation that never started releases its credit. Started writes without evidence of completion remain uncertain. A later receipt can narrow that uncertainty once per confirmed byte, including after revocation. [Regression tests](tests/usage.rs) cover duplicate and conflicting notifications. The local counters span one boot, expose no account or device identifiers, and do not determine charges. Durable reporting and reconciliation across nodes need a Server allocation.
+
 ## Production binary
 
 Build only the production package with `cargo build --frozen --release -p dn7-relay --bin dn7-relay`. All three modes refuse startup if the [node settings](src/config.rs) or required [TLS material](src/tls.rs) are missing or invalid.

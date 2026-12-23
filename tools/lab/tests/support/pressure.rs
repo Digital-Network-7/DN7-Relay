@@ -125,6 +125,13 @@ async fn full_window_renews_releases_only_acknowledged_bytes_and_remains_revocab
     rig.revoke(&ticket).await;
     closed(&mut socket, Reason::Revoked).await;
     assert_eq!(state.released.load(SeqCst), 1);
+    let totals = rig.books.totals().unwrap();
+    assert_eq!(
+        totals.download.confirmed,
+        u64::from(OUTPUT_WINDOW_BYTES) + 17
+    );
+    assert_eq!(totals.download.pending + totals.download.unknown, 0);
+    assert_eq!(totals.upload.confirmed, 0);
 }
 
 #[tokio::test]
@@ -149,6 +156,12 @@ async fn stalled_target_write_is_dropped_on_revocation() {
     closed(&mut socket, Reason::Revoked).await;
     assert_eq!(state.writes.load(SeqCst), 1);
     assert_eq!(state.released.load(SeqCst), 1);
+    // The first write was polled and then interrupted. The second remained
+    // queued. Neither can be charged without proof of transport completion.
+    let totals = rig.books.totals().unwrap();
+    assert_eq!(totals.upload.confirmed + totals.upload.pending, 0);
+    assert_eq!(totals.upload.unknown, MAX_BINARY_BYTES as u64);
+    assert_eq!(totals.download.confirmed, 0);
 }
 
 #[tokio::test]

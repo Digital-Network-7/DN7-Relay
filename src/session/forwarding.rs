@@ -1,6 +1,7 @@
 //! One owner serializes Core transitions. No spawned task can keep writing
 //! to the user or SSH after its owner is dropped.
 use super::*;
+use crate::usage::{Direction, Reservation};
 use bytes::Bytes;
 use dn7_protocol::v1::{MAX_BINARY_BYTES, control::Renew};
 use futures_util::stream::FuturesUnordered;
@@ -100,20 +101,36 @@ impl InputQueue {
     }
 }
 
-async fn write_input<W: PtyWriter>(mut writer: W, item: Input) -> Outcome<(W, usize)> {
+async fn write_input<W: PtyWriter>(
+    mut writer: W,
+    item: Input,
+    mut reservation: Option<Reservation>,
+) -> Outcome<(W, usize)> {
     let bytes = match &item {
         Input::Data(bytes) => bytes.len(),
         Input::Resize(_) => 0,
     };
+    if let Some(r) = reservation.as_mut() {
+        r.start().map_err(|_| RelayUnavailable)?;
+    }
     writer.write(item).await?;
+    if let Some(r) = reservation {
+        r.confirm_all().map_err(|_| RelayUnavailable)?;
+    }
     Ok((writer, bytes))
 }
 
-async fn write_output(mut out: Out, data: Bytes) -> Outcome<(Out, usize)> {
+async fn write_output(
+    mut out: Out,
+    data: Bytes,
+    mut reservation: Reservation,
+) -> Outcome<(Out, usize)> {
     let len = data.len();
+    reservation.start().map_err(|_| RelayUnavailable)?;
     out.send(Message::Binary(data))
         .await
         .map_err(|_| RelayUnavailable)?;
+    reservation.confirm_all().map_err(|_| RelayUnavailable)?;
     Ok((out, len))
 }
 
@@ -227,15 +244,32 @@ impl Owner {
             if to_ssh.is_empty()
                 && let Some(item) = queue.next()
             {
+                let reservation = match &item {
+                    Input::Data(bytes) => Some(
+                        self.usage
+                            .as_mut()
+                            .ok_or(RelayUnavailable)?
+                            .reserve(Direction::Upload, bytes.len(), false)
+                            .map_err(|_| RelayUnavailable)?,
+                    ),
+                    Input::Resize(_) => None,
+                };
                 input_stall = Some(Instant::now() + STALL);
                 to_ssh.push(write_input(
                     writer.take().ok_or(ProtocolInvalidState)?,
                     item,
+                    reservation,
                 ));
             }
             let credit = self.machine.output_available();
             let writable = credit.min(MAX_BINARY_BYTES).min(early.len());
             if to_web.is_empty() && writable != 0 {
+                let reservation = self
+                    .usage
+                    .as_mut()
+                    .ok_or(RelayUnavailable)?
+                    .reserve(Direction::Download, writable, false)
+                    .map_err(|_| RelayUnavailable)?;
                 self.machine
                     .send_output(writable)
                     .map_err(|_| ProtocolInvalidState)?;
@@ -243,6 +277,7 @@ impl Owner {
                 to_web.push(write_output(
                     out.take().ok_or(ProtocolInvalidState)?,
                     early.split_to(writable),
+                    reservation,
                 ));
             }
             let stall = output_stall.into_iter().chain(input_stall).min();

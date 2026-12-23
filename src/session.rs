@@ -6,6 +6,7 @@ pub use forwarding::{Input, Output, Pty, PtyReader, PtyWriter};
 use crate::{
     control::{Channel, RPC_TIMEOUT},
     runtime::Drain,
+    usage::{LocalBooks, Task},
     ws::Socket,
 };
 use dn7_protocol::{
@@ -132,6 +133,8 @@ struct Owner {
     closing: bool,
     revoke_reason: Option<Reason>,
     ready_write_pending: bool,
+    books: LocalBooks,
+    usage: Option<Task>,
 }
 
 impl Owner {
@@ -252,6 +255,11 @@ impl Owner {
             .map_err(|_| AuthInvalidGrant)?;
         let data = g.data.clone();
         let connection = self.wait(reader, target.connect(&data)).await?;
+        self.usage = Some(
+            self.books
+                .begin(&data.budget_ref, *self.id.as_uuid())
+                .map_err(|_| RelayUnavailable)?,
+        );
         let g = self.grant.as_mut().ok_or(AuthInvalidGrant)?;
         self.machine
             .begin_pty(&mut g.lease, start.elapsed())
@@ -318,7 +326,13 @@ impl Owner {
     }
 }
 
-pub(crate) async fn serve<T: Target>(socket: Browser, channel: Channel, target: T, drain: Drain) {
+pub(crate) async fn serve<T: Target>(
+    socket: Browser,
+    channel: Channel,
+    target: T,
+    drain: Drain,
+    books: LocalBooks,
+) {
     let (mut out, mut reader) = socket.split();
     let mut machine = RelaySession::default();
     let first = tokio::select! {
@@ -348,6 +362,8 @@ pub(crate) async fn serve<T: Target>(socket: Browser, channel: Channel, target: 
         closing: false,
         revoke_reason: None,
         ready_write_pending: false,
+        books,
+        usage: None,
     };
     let opened = owner
         .establish(&mut reader, &mut out, start, attach, target)
@@ -358,6 +374,9 @@ pub(crate) async fn serve<T: Target>(socket: Browser, channel: Channel, target: 
         Ok(pty) => owner.active(&mut reader, &mut available, pty).await,
         Err(code) => Err(code),
     };
+    if let Some(mut usage) = owner.usage.take() {
+        usage.stop();
+    }
     owner.machine.stop();
     let Some(mut out) = available.filter(|_| !owner.ready_write_pending) else {
         drop(reader);

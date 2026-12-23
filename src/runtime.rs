@@ -6,6 +6,7 @@ use crate::{
     control::{self, Channel},
     session::{self, Target},
     tls::Identity,
+    usage::LocalBooks,
     ws,
 };
 use axum::{Router, http::StatusCode, routing::get};
@@ -27,6 +28,7 @@ fn probes(
     slots: Arc<Semaphore>,
     limit: usize,
     drain: Drain,
+    books: Option<LocalBooks>,
 ) -> Router {
     let rx = link.clone();
     let capacity = slots.clone();
@@ -46,18 +48,39 @@ fn probes(
         .route(
             "/metrics",
             get(move || async move {
-                format!(
+                use axum::response::IntoResponse;
+                use std::fmt::Write;
+                let mut metrics = format!(
                     "dn7_control_connected {}\ndn7_draining {}\ndn7_terminal_slots_used {}\n",
                     u8::from(ready(&link)),
                     u8::from(drain.is_draining()),
                     limit - slots.available_permits()
-                )
+                );
+                if let Some(books) = books {
+                    let Ok(totals) = books.totals() else {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    };
+                    for (direction, counts) in
+                        [("upload", totals.upload), ("download", totals.download)]
+                    {
+                        for (kind, value) in [
+                            ("confirmed_total", counts.confirmed),
+                            ("pending", counts.pending),
+                            ("unknown", counts.unknown),
+                        ] {
+                            let _ = writeln!(
+                                metrics,
+                                "dn7_payload_bytes_{kind}{{direction=\"{direction}\"}} {value}"
+                            );
+                        }
+                    }
+                }
+                metrics.into_response()
             }),
         )
 }
 
-/// The production binary has no target policy in M2. It can expose only its
-/// private health surface, never a test fallback or public session endpoint.
+/// Standby exposes only private health probes without an admission policy.
 pub async fn standby(settings: Settings) -> Result<()> {
     settings.validate()?;
     let (_, rx) = watch::channel(None);
@@ -66,6 +89,7 @@ pub async fn standby(settings: Settings) -> Result<()> {
         Arc::new(Semaphore::new(settings.max_sessions)),
         settings.max_sessions,
         Drain::default(),
+        None,
     );
     axum::serve(TcpListener::bind(settings.admin).await?, app).await?;
     Ok(())
@@ -74,12 +98,17 @@ pub async fn standby(settings: Settings) -> Result<()> {
 /// A caller must explicitly supply a target implementation. There is no default.
 /// SIGTERM or Ctrl+C closes admission first. A second signal ends the grace period.
 #[cfg(unix)]
-pub async fn run<T: Target>(settings: Settings, identity: Identity, target: T) -> Result<()> {
+pub async fn run<T: Target>(
+    settings: Settings,
+    identity: Identity,
+    target: T,
+    books: LocalBooks,
+) -> Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let drain = Drain::default();
-    let relay = run_with_drain(settings, identity, target, drain.clone());
+    let relay = run_with_drain(settings, identity, target, drain.clone(), books);
     tokio::pin!(relay);
     for grace in [Drain::MAX_GRACE, Duration::ZERO] {
         tokio::select! {
@@ -97,6 +126,7 @@ pub async fn run_with_drain<T: Target>(
     identity: Identity,
     target: T,
     drain: Drain,
+    books: LocalBooks,
 ) -> Result<()> {
     settings.validate()?;
     let public = TcpListener::bind(settings.terminal).await?;
@@ -108,6 +138,7 @@ pub async fn run_with_drain<T: Target>(
         slots.clone(),
         settings.max_sessions,
         drain.clone(),
+        Some(books.clone()),
     );
     let address = settings.control;
     let supervise = control::supervise(address, identity.control, links);
@@ -135,6 +166,7 @@ pub async fn run_with_drain<T: Target>(
                     let expected = settings.terminal.to_string();
                     let origin = settings.web_origin.clone();
                     let adapter = target.clone();
+                    let books=books.clone();
                     tasks.spawn(async move {
                         let _slot = permit;
                         let upgrade = async {
@@ -148,7 +180,7 @@ pub async fn run_with_drain<T: Target>(
                             socket = upgrade => socket,
                         }) else { return };
                         if channel.alive() {
-                            session::serve(socket, channel, adapter,drain).await
+                            session::serve(socket, channel, adapter,drain,books).await
                         }
                     });
                 }

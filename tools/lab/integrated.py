@@ -153,11 +153,34 @@ def start_signer(stack, node, source):
     return signer
 
 
-def exercise(api, ids, bindir, client):
+def check_totals(admin, output):
+    size, = (int(line.split(b"=")[1]) for line in output.splitlines() if line.startswith(b"pty.read="))
+    sent = len(b"stty size\runicode\rwait\r\x03exit\r")
+    if size == 0:
+        raise RuntimeError("missing PTY bytes")
+    http = HTTPConnection(LOCALHOST, admin, timeout=2)
+    try:
+        http.request("GET", "/metrics")
+        response = http.getresponse()
+        if response.status != 200:
+            raise RuntimeError("metrics unavailable")
+        metrics = response.read(8192).decode("ascii").splitlines()
+        for direction, count in (("upload", sent), ("download", size)):
+            for kind, expected in (("confirmed_total", count), ("pending", 0), ("unknown", 0)):
+                row = f'dn7_payload_bytes_{kind}{{direction="{direction}"}} {expected}'
+                if metrics.count(row) != 1:
+                    raise RuntimeError(f"wrong {direction} byte counters")
+        print(f"Verified logical payload bytes: {sent} up, {size} down")
+    finally:
+        http.close()
+
+
+def exercise(api, ids, bindir, client, admin):
     payload = dict(**ids, purpose="terminal", terminal=dict(cols=137, rows=43))
     issued = api.call("POST", "sessions", 201, payload, **{"Idempotency-Key": str(uuid.uuid4())})
-    subprocess.run([bindir / "lab-smoke", "--issued", client], timeout=40,
-                   input=json.dumps(issued).encode(), check=True)
+    result = subprocess.run([bindir / "lab-smoke", "--issued", client], timeout=40,
+                            input=json.dumps(issued).encode(), check=True, stdout=subprocess.PIPE)
+    check_totals(admin, result.stdout)
     api.call("POST", "auth/logout", 204)
     api.call("GET", "sessions/capabilities", 401)
     print("DN7 Server: account, assets, mTLS grant, signer, OpenSSH and logout verified")
@@ -205,7 +228,7 @@ def main():
                         break
                 time.sleep(0.05)
             if args.check:
-                exercise(api, ids, bindir, client)
+                exercise(api, ids, bindir, client, admin)
             else:
                 api.call("POST", "auth/logout", 204)
                 print(f"DN7_TEST_DIR={client}", flush=True)
