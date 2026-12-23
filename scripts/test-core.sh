@@ -1,5 +1,5 @@
 #!/bin/sh
-# Simulate GitHub with a disposable file:// mirror, including a shallow source.
+# Simulate GitHub with a disposable file:// mirror of both locked revisions.
 set -eu
 cd "$(dirname "$0")/.."
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
@@ -16,9 +16,11 @@ cd "$work"
 repo=$(sed -n 's/^repository=//p' core.lock)
 tag=$(sed -n 's/^tag=//p' core.lock)
 ref=refs/tags/$tag
-core=.deps/DN7-Core
+core=.deps/DN7-Core-transfer-v1
+base=$(sed -n 's/^commit=//p' core.lock)
+transfer=$(sed -n 's/^transfer_commit=//p' core.lock)
 git init --quiet --bare --object-format=sha256 mirror
-git -C mirror fetch --quiet --depth=1 --no-tags "file://$source_dir/$core" "$ref:$ref"
+git -C mirror fetch --quiet --no-tags "file://$source_dir/$core" "$ref:$ref" refs/remotes/origin/main:refs/heads/main
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$PWD/mirror.insteadOf" GIT_CONFIG_VALUE_0="$repo"
 
 reject() {
@@ -49,8 +51,10 @@ echo 'protocol=$(touch executed)' >>core.lock
 reject prepare core.lock
 [ ! -e executed ]
 tag_object=$(git -C "$core" rev-parse "$ref")
-sed "s/commit=.*/commit=$tag_object/" "$source_dir/core.lock" >core.lock
-reject check 'locked commit'
+sed "s/^commit=.*/commit=$tag_object/" "$source_dir/core.lock" >core.lock
+reject check 'locked terminal baseline'
+sed "s/^transfer_commit=.*/transfer_commit=$base/" "$source_dir/core.lock" >core.lock
+reject check 'missing Transfer V1'
 cp "$source_dir/core.lock" .
 
 printf 'local edits\n' >>"$core/README.md"
@@ -75,7 +79,10 @@ git -C "$core" checkout --quiet --detach "$wrong"
 reject prepare 'HEAD differs'
 [ "$(git -C "$core" rev-parse HEAD)" = "$wrong" ]
 git -C mirror fetch --quiet --no-tags "file://$PWD/$core" HEAD
-git -C "$core" checkout --quiet --detach "$ref"
+git -C "$core" checkout --quiet --detach "$transfer"
+sed "s/^transfer_commit=.*/transfer_commit=$wrong/" "$source_dir/core.lock" >core.lock
+reject check 'descend from the terminal baseline'
+cp "$source_dir/core.lock" .
 git -C mirror -c user.name=test -c user.email=test@example.invalid tag -fa "$tag" -m moved FETCH_HEAD >/dev/null
 reject prepare 'remote'
 sh scripts/core.sh check

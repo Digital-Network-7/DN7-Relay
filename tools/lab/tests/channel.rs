@@ -34,8 +34,9 @@ use uuid::Uuid;
 type Socket = ws::Socket<TlsStream<TcpStream>>;
 #[path = "support/pressure.rs"]
 mod pressure;
-const CREATE: &[u8] =
-    include_bytes!("../../../.deps/DN7-Core/contracts/v1/fixtures/valid/request/create.json");
+const CREATE: &[u8] = include_bytes!(
+    "../../../.deps/DN7-Core-transfer-v1/contracts/v1/fixtures/valid/request/create.json"
+);
 
 struct Rig<T = Simulated> {
     dir: PathBuf,

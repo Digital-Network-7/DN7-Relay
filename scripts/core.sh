@@ -13,18 +13,19 @@ case "$*" in
     *) echo "usage: sh scripts/core.sh prepare|check" >&2; exit 2 ;;
 esac
 
-# The lock is data. Accept exactly these four fields, with a full SHA-256 ID.
+# The lock is data. Accept exactly these six fields, with full SHA-256 IDs.
 repo=https://github.com/Digital-Network-7/DN7-Core.git
 tag=v0.1.0-rc.1
 ref=refs/tags/$tag
-core=.deps/DN7-Core
+core=.deps/DN7-Core-transfer-v1
 [ -f core.lock ] && [ ! -L core.lock ] || fail "missing or invalid core.lock"
-commit=$(sed -n 's/^commit=//p' core.lock)
-case "$commit" in
+base=$(sed -n 's/^commit=//p' core.lock)
+commit=$(sed -n 's/^transfer_commit=//p' core.lock)
+case "$base$commit" in
     *[!0-9a-f]*) fail "invalid commit in core.lock" ;;
 esac
-[ "${#commit}" -eq 64 ] || fail "expected full SHA-256 commit in core.lock"
-printf 'repository=%s\ntag=%s\ncommit=%s\nprotocol=V1\n' "$repo" "$tag" "$commit" |
+[ "${#base}" -eq 64 ] && [ "${#commit}" -eq 64 ] || fail "expected full SHA-256 commit in core.lock"
+printf 'repository=%s\ntag=%s\ncommit=%s\nprotocol=V1\ntransfer_commit=%s\ntransfer_protocol=V1\n' "$repo" "$tag" "$base" "$commit" |
     cmp -s - core.lock || fail "invalid core.lock (expected DN7-Core $tag, protocol V1)"
 
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
@@ -34,8 +35,17 @@ export GIT_NO_REPLACE_OBJECTS=1 GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1
 check_tag() {
     git -C "$1" rev-parse --verify --quiet "$ref^{tag}" >/dev/null ||
         fail "missing annotated tag $tag"
-    [ "$(git -C "$1" rev-parse --verify "$ref^{commit}")" = "$commit" ] ||
-        fail "$tag does not point at the locked commit"
+    [ "$(git -C "$1" rev-parse --verify "$ref^{commit}")" = "$base" ] ||
+        fail "$tag does not point at the locked terminal baseline"
+    git -C "$1" merge-base --is-ancestor "$base" "$commit" ||
+        fail "Transfer revision must descend from the terminal baseline"
+    git -C "$1" merge-base --is-ancestor "$commit" refs/remotes/origin/main ||
+        fail "Transfer revision is absent from fetched main history"
+    git -C "$1" diff --quiet --no-ext-diff "$base" "$commit" -- \
+        contracts/v1 crates/dn7-protocol/src/v1 crates/dn7-types ||
+        fail "terminal V1 or shared type definitions diverge from baseline"
+    git -C "$1" cat-file -e "$commit:crates/dn7-protocol/src/transfer/v1/mod.rs" ||
+        fail "missing Transfer V1"
 }
 
 check_tree() (
@@ -59,17 +69,17 @@ if [ "$1" = prepare ]; then
     fi
     remote=$(git ls-remote --exit-code --tags "$repo" "$ref^{}") ||
         fail "cannot resolve remote annotated tag $tag"
-    [ "$remote" = "$(printf '%s\t%s^{}' "$commit" "$ref")" ] ||
+    [ "$remote" = "$(printf '%s\t%s^{}' "$base" "$ref")" ] ||
         fail "remote $tag does not point at the locked commit"
 
     if [ ! -e "$core" ]; then
         mkdir -p .deps
         work=$(mktemp -d .deps/.prepare.XXXXXXXX)
         trap 'rm -rf "$work"' EXIT
-        candidate=$work/DN7-Core
+        candidate=$work/DN7-Core-transfer-v1
         git init --quiet --object-format=sha256 "$candidate"
         git -C "$candidate" remote add origin "$repo"
-        git -C "$candidate" fetch --quiet --depth=1 --no-tags origin "$ref:$ref"
+        git -C "$candidate" fetch --quiet --no-tags origin "$ref:$ref" refs/heads/main:refs/remotes/origin/main
         check_tag "$candidate"
         git -C "$candidate" checkout --quiet --detach "$commit"
         check_tree "$candidate"
@@ -79,4 +89,4 @@ if [ "$1" = prepare ]; then
     fi
 fi
 check_tree "$core"
-printf 'Core %s (V1) verified at %s\n' "$tag" "$commit"
+printf 'Core %s terminal baseline and Transfer V1 verified at %s\n' "$tag" "$commit"

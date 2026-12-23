@@ -27,8 +27,9 @@ use ring::{digest, hmac, rand::SystemRandom};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub(crate) const PROFILE: &[u8] =
-    include_bytes!("../../../.deps/DN7-Core/contracts/v1/fixtures/valid/request/create.json");
+pub(crate) const PROFILE: &[u8] = include_bytes!(
+    "../../../.deps/DN7-Core-transfer-v1/contracts/v1/fixtures/valid/request/create.json"
+);
 const TICKET_TTL: Duration = Duration::from_secs(30);
 const SETUP_LIMIT: Duration = Duration::from_secs(20);
 const CLEANUP_LIMIT: Duration = Duration::from_secs(5);

@@ -12,7 +12,7 @@ DN7 Relay 承担 DN7 数据转发。本地环境已支持 Core V1 会话授权�
 
 ## 构建与测试
 
-在 macOS 或 Linux 上安装 [rustup](https://rustup.rs/)、C 编译工具链和支持 SHA-256 仓库的 Git。[rust-toolchain.toml](rust-toolchain.toml) 固定 Rust 1.100.1，最低支持 1.96.0。
+在 macOS 或 Linux 上安装 [rustup](https://rustup.rs/)、OpenSSH 服务端工具（含 `sftp-server`）、C 编译工具链和支持 SHA-256 仓库的 Git。[rust-toolchain.toml](rust-toolchain.toml) 固定 Rust 1.100.1，最低支持 1.96.0。
 
 首次准备需要联网，在仓库根目录执行以下命令。
 
@@ -21,7 +21,7 @@ sh scripts/core.sh prepare
 cargo fetch --locked
 ```
 
-[core.lock](core.lock) 固定 [DN7 Core v0.1.0-rc.1](https://github.com/Digital-Network-7/DN7-Core/tree/v0.1.0-rc.1) 和 V1 协议。`prepare` 核对远端标注标签所指向的完整 SHA-256 提交号，仅在 `.deps/DN7-Core` 不存在时创建检出。Cargo 通过本地路径引用 Core，单靠 [Cargo.lock](Cargo.lock) 无法核验这份代码的提交号。
+[core.lock](core.lock) 固定终端基线 [DN7 Core v0.1.0-rc.1](https://github.com/Digital-Network-7/DN7-Core/tree/v0.1.0-rc.1) 和新增[文件协议 V1 的提交](https://github.com/Digital-Network-7/DN7-Core/tree/8e3e55a805c25f5607e606692f6f72ce0112d12fd937243abadb8a05227219d1)。`prepare` 核对标注标签、完整 SHA-256 提交号和 main 历史，确认终端协议和公共类型保持不变。只在 `.deps/DN7-Core-transfer-v1` 不存在时创建检出，保留原有依赖。Cargo 通过本地路径引用 Core，单靠 [Cargo.lock](Cargo.lock) 无法核验这份代码的提交号。
 
 工具链与依赖缓存完成后，可离线执行以下检查。多进程测试需要有权限监听和连接本机回环端口。
 
@@ -56,6 +56,12 @@ cargo test --frozen -p dn7-relay-lab --test processes
 本机 `/metrics` 按方向提供 `dn7_payload_bytes_confirmed_total`、`dn7_payload_bytes_pending` 和 `dn7_payload_bytes_unknown`。上行统计 SSH 通道成功接收的终端输入，下行统计向浏览器传输层成功写入的输出。它们无法证明远端命令执行或客户端画面渲染。协议头、调窗、心跳、回执和网络开销不参与计算。
 
 [计量模块](src/usage.rs)按实例、预算分配、账期、任务、方向和序号预留每次写入。尚未开始就取消的操作释放额度。已经开始却无法确认结果的字节单独冻结，撤权后仍可凭原操作回执逐步确认，每字节只计一次。[回归测试](tests/usage.rs)覆盖重复通知和互相矛盾的回执。当前计数仅限本次运行，不带账户或设备标识，不用于收费。跨节点的持久化报告和对账仍需服务端预算分配。
+
+## SFTP 文件操作
+
+[文件适配器](src/files/sftp.rs)每次接收一条已认证的 SFTP V3 子系统连接、一份文件授权和预先核准的起始目录。它逐段核对路径、目录权限和原始 UTF-8 名称。它拒绝跟随链接、截断目录或替换已有文件。目标端必须在独立的受限账户内强制隔离文件根目录，并确保没有不受信任的并发写入者。SFTP V3 的路径检查无法代替这些限制，也不能提供下载快照。
+
+每块最多 32 KiB，受远程端声明的限制进一步约束。上传时先独占创建同目录临时文件，完成写入并核对长度，在支持时同步，然后关闭。在提交意图获得确认后，通过 OpenSSH 的硬链接扩展原子创建新文件名。远端缺少该能力时拒绝上传。确认丢失时保留不确定状态，不重试、不删除目标。[回归测试](tests/sftp.rs)通过私有管道直接运行本机 OpenSSH 的 `sftp-server`，包括并发冲突、确认丢失、空文件及跨块数据。此组测试只覆盖 SFTP 层。
 
 ## 生产程序
 

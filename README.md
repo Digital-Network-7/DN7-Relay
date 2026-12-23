@@ -12,7 +12,7 @@ The [lab](tools/lab/README.md) uses an isolated authority on HTTPS and a mutuall
 
 ## Build and test
 
-On macOS or Linux, install [rustup](https://rustup.rs/), a C toolchain and Git with SHA-256 repository support. [rust-toolchain.toml](rust-toolchain.toml) selects Rust 1.100.1. The minimum supported version is 1.96.0.
+On macOS or Linux, install [rustup](https://rustup.rs/), a C toolchain, OpenSSH server tools including `sftp-server` and Git with SHA-256 repository support. [rust-toolchain.toml](rust-toolchain.toml) selects Rust 1.100.1. The minimum supported version is 1.96.0.
 
 Run these commands from the repository root with network access on first setup.
 
@@ -21,7 +21,7 @@ sh scripts/core.sh prepare
 cargo fetch --locked
 ```
 
-[core.lock](core.lock) pins [DN7 Core v0.1.0-rc.1](https://github.com/Digital-Network-7/DN7-Core/tree/v0.1.0-rc.1) and protocol V1. `prepare` compares the commit behind the remote annotated tag with the full SHA-256 ID. It creates `.deps/DN7-Core` only if absent. Cargo uses a local path, so [Cargo.lock](Cargo.lock) alone cannot verify the Core revision.
+[core.lock](core.lock) pins the [DN7 Core v0.1.0-rc.1](https://github.com/Digital-Network-7/DN7-Core/tree/v0.1.0-rc.1) terminal baseline and the [Transfer V1 revision](https://github.com/Digital-Network-7/DN7-Core/tree/8e3e55a805c25f5607e606692f6f72ce0112d12fd937243abadb8a05227219d1). `prepare` checks the annotated tag, full SHA-256 commit IDs, ancestry on main and unchanged terminal contracts and shared types. It creates `.deps/DN7-Core-transfer-v1` only if absent, leaving older dependencies intact. Cargo uses a local path, so [Cargo.lock](Cargo.lock) alone cannot verify the Core revision.
 
 With the toolchain and dependencies cached, these checks run offline. The process tests need permission to open local loopback sockets.
 
@@ -56,6 +56,12 @@ A remote status, signal or EOF stops new client input and cancels the pending SS
 The loopback `/metrics` endpoint exports `dn7_payload_bytes_confirmed_total`, `dn7_payload_bytes_pending` and `dn7_payload_bytes_unknown` by direction. Upload counts terminal payload accepted by the SSH channel writer. Download counts output successfully written to the browser transport. Neither counter proves execution at the remote host or rendering at the client. Headers, resizes, heartbeats, acknowledgments and transport overhead are excluded.
 
 The [ledger](src/usage.rs) reserves each operation against the current instance, allocation, period, task, direction and sequence. A cancelled operation that never started releases its credit. Started writes without evidence of completion remain uncertain. A later receipt can narrow that uncertainty once per confirmed byte, including after revocation. [Regression tests](tests/usage.rs) cover duplicate and conflicting notifications. The local counters span one boot, expose no account or device identifiers, and do not determine charges. Durable reporting and reconciliation across nodes need a Server allocation.
+
+## SFTP operations
+
+The [file adapter](src/files/sftp.rs) takes one authenticated SFTP V3 subsystem, a transfer grant and a preconfigured starting directory. It checks path components, directory permissions and raw UTF-8 names. It refuses to follow links, truncate listings or replace existing files. The target must enforce root isolation under a dedicated restricted account and exclude untrusted concurrent writers. SFTP V3 path checks alone cannot provide these guarantees or a snapshot for downloads.
+
+Blocks are limited to 32 KiB and lower advertised server limits. Uploads use an exclusive staging file in the same directory, verified size, sync where supported and successful close. After acknowledgment of commit intent, the OpenSSH hardlink extension creates the new name atomically. Missing support disables upload. A lost acknowledgment leaves the outcome uncertain without a retry or removal of the destination. [Regression tests](tests/sftp.rs) run the local OpenSSH `sftp-server` directly over private pipes, covering concurrent conflicts, lost acknowledgments, empty files and data spanning many blocks. These tests cover only the SFTP layer.
 
 ## Production binary
 
