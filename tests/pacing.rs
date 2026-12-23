@@ -373,3 +373,95 @@ async fn isolated_scopes_and_bad_policy_fail_closed() {
     s.overage = Some(Rate::quarter_second(11_000_000).unwrap());
     assert!(make(vec![("a", s)]).is_err());
 }
+
+// Model an active file transport which can poll for more bytes before a
+// full scheduling interval passes. Even at high rates, consuming every
+// fractional refill as a new write can cost one poll and receipt per byte.
+#[tokio::test(start_paused = true)]
+async fn bulk_repolls_are_batched_without_losing_throughput_or_credit() {
+    let rate = 29_000_000;
+    let a = share(rate, 2);
+    let burst = a.rate.burst_bytes() as usize;
+    let books = policy(node(rate), &[("alice", a)]);
+    let task = start(&books, "alice");
+    let mut trace = copy(&task, Upload, File, burst).await;
+    let mut left = 131_072;
+    let mut writes = 0;
+    let start = Instant::now();
+    while left > 0 {
+        advance(Duration::from_micros(20)).await;
+        let mut permit = task
+            .schedule(Download, File, left.min(16_384))
+            .await
+            .unwrap();
+        let bytes = permit.bytes();
+        assert!(bytes > 0 && bytes <= left && bytes <= 16384);
+        permit.start().unwrap();
+        trace.push(Sample {
+            at: Instant::now(),
+            n: bytes as u64,
+            fast: permit.high_speed(),
+        });
+        permit.confirm_all().unwrap();
+        left -= bytes;
+        writes += 1;
+    }
+    eprintln!(
+        "128 KiB after burst: {writes} bulk writes in {:?}",
+        start.elapsed()
+    );
+    assert!(writes <= 64, "{writes} bulk writes for 128 KiB");
+    assert!(start.elapsed() <= Duration::from_millis(55));
+    envelope(&trace, a.rate);
+    let counts = books.totals().unwrap();
+    assert_eq!(counts.upload.confirmed, burst as u64);
+    assert_eq!(counts.download.confirmed, 131_072);
+    assert_eq!(counts.high_speed.confirmed, burst as u64 + 131_072);
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_a_file_batch_never_reserves_interactive_credit() {
+    let a = share(800_000, 1);
+    let books = policy(node(800_000), &[("owner", a)]);
+    let bulk = start(&books, "owner");
+    let interactive = start(&books, "owner");
+    copy(&bulk, Upload, File, a.rate.burst_bytes() as usize).await;
+    advance(Duration::from_micros(40)).await;
+    let mut file = Box::pin(bulk.schedule(Download, File, 16_384));
+    assert!(futures_util::poll!(&mut file).is_pending());
+    let now = Instant::now();
+    let mut key = interactive.schedule(Upload, Terminal, 4).await.unwrap();
+    assert_eq!(key.bytes(), 4);
+    assert_eq!(now.elapsed(), Duration::ZERO);
+    key.start().unwrap();
+    key.confirm_all().unwrap();
+    let mut block = file.await.unwrap();
+    assert!(block.bytes() >= 1000);
+    assert!(now.elapsed() <= Duration::from_millis(11));
+    block.start().unwrap();
+    block.confirm_all().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_small_credits_are_never_held_for_an_unreachable_batch() {
+    let mut n = node(1_000_000);
+    let mut a = share(1_000_000, 3);
+    let burst = a.rate.burst_bytes();
+    n.forwarding_bytes = burst + 3;
+    a.high_bytes = burst + 3;
+    let books = policy(n, &[("owner", a)]);
+    let task = start(&books, "owner");
+    copy(&task, Download, File, burst as usize).await;
+    advance(Duration::from_micros(24)).await;
+    let now = Instant::now();
+    let mut last = task.schedule(Upload, File, 16_384).await.unwrap();
+    assert_eq!(last.bytes(), 3);
+    assert_eq!(now.elapsed(), Duration::ZERO);
+    last.start().unwrap();
+    last.confirm_all().unwrap();
+    assert_eq!(books.remaining().unwrap(), Some(0));
+    assert!(matches!(
+        task.schedule(Download, File, 1).await,
+        Err(Error::Capacity)
+    ));
+}

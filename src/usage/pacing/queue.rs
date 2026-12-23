@@ -8,6 +8,11 @@ use tokio::time::sleep_until;
 
 const SLICE: usize = 16 * 1024;
 const SHORT: usize = 1024;
+// A partial refill can otherwise cause a stream of tiny writes whose cost
+// consumes the next refill. Bound the wait by this bid's original arrival.
+// No payload credit is reserved until the actual scheduling turn.
+const BATCH: u64 = 4 * 1024;
+const MAX_BATCH_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
 const LIMIT: usize = 1024;
 // First, second and third priority each get a turn. Additional turns for
 // higher priorities never prevent lower-priority accounts from making progress.
@@ -27,6 +32,7 @@ struct Bid {
     task: Arc<()>,
     direction: Direction,
     short: bool,
+    batch_until: Instant,
     bytes: u64,
     signal: Arc<Notify>,
 }
@@ -132,22 +138,30 @@ impl Engine {
             } else {
                 bid.bytes
             };
+            let requested = requested.min(self.remaining);
+            let batch = if !bid.short && now < bid.batch_until {
+                requested.min(BATCH)
+            } else {
+                1
+            };
+            let ready_at = |bucket: &Bucket, available: u64| {
+                if available == 0 {
+                    bucket.wake(requested)
+                } else if available < batch {
+                    bucket.wake(batch).min(bid.batch_until)
+                } else {
+                    now
+                }
+            };
             let mut n = requested.min(node_available);
-            let mut at = now;
-            if node_available == 0 {
-                at = at.max(self.node.wake(requested))
-            }
+            let mut at = ready_at(&self.node, node_available);
             let available = account.rate.available(now)?;
-            if available == 0 {
-                at = at.max(account.rate.wake(requested))
-            }
+            at = at.max(ready_at(&account.rate, available));
             n = n.min(available);
             if !high {
                 if let Some(slow) = &mut account.low {
                     let available = slow.available(now)?;
-                    if available == 0 {
-                        at = at.max(slow.wake(requested))
-                    }
+                    at = at.max(ready_at(slow, available));
                     n = n.min(available);
                 } else {
                     // A missing excess allowance is a refusal, never an
@@ -261,6 +275,7 @@ impl Ticket {
             task: writer.generation.clone(),
             direction,
             short: traffic == Traffic::Terminal && bytes <= SHORT,
+            batch_until: Instant::now() + MAX_BATCH_WAIT,
             bytes: bytes.min(SLICE) as u64,
             signal: signal.clone(),
         });
