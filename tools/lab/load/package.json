@@ -1,0 +1,11 @@
+{
+  "name": "dn7-local-capacity-lab",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "ws": "8.23.4"
+  }
+}

@@ -54,6 +54,16 @@ jobs:
           cargo build --frozen -p dn7-relay-lab --bins
           python3 tools/lab/openssh.py --check
 
+      - uses: actions/setup-node@v7
+        if: matrix.toolchain == 'pinned' && matrix.os == 'ubuntu-latest'
+        with:
+          node-version: '24'
+      - name: Check mixed-load measurements offline
+        if: matrix.toolchain == 'pinned' && matrix.os == 'ubuntu-latest'
+        run: |
+          npm ci --prefix tools/lab/load --ignore-scripts --no-fund --no-audit
+          node --check tools/lab/load/client.mjs
+          python3 -B tools/lab/load/test_local.py
       - name: Check account, terminal and independent SFTP paths
         if: matrix.toolchain == 'pinned' && matrix.os == 'ubuntu-latest'
         env:
@@ -73,3 +83,4 @@ jobs:
           python3 -B tools/lab/integrated.py --check --files --metered --server "$staging/target/debug/dn7-server"
           python3 -B tools/lab/integrated.py --check --files --metered --meter-loss --server "$staging/target/debug/dn7-server"
           python3 -B tools/lab/integrated.py --check --files --metered --node-budget --server "$staging/target/debug/dn7-server"
+          python3 -B tools/lab/load/run.py --profile smoke --bin-dir target/debug --server "$staging/target/debug/dn7-server"

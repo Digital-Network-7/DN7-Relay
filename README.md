@@ -57,6 +57,12 @@ The loopback `/metrics` endpoint exports `dn7_payload_bytes_confirmed_total`, `d
 
 The [ledger](src/usage.rs) reserves each operation against the current instance, allocation, period, task, direction and sequence. A cancelled operation that never started releases its credit. Started writes without evidence of completion remain uncertain. A later receipt can narrow that uncertainty once per confirmed byte, including after revocation. [Regression tests](tests/usage.rs) cover duplicate and conflicting notifications. The local counters span one boot, expose no account or device identifiers, and do not determine charges. Use online account metering below for durable Server evidence across roles.
 
+## Timing a revocation
+
+Each terminal or file role reports `dn7_revoke_stop_microseconds` on its private metrics endpoint. Cumulative `_bucket` counts include a 100,000 µs boundary, with `_count`, `_sum` and `_max` for the process lifetime. Time starts at receipt of the full control message before application decoding and ends when the matching owner blocks new business writes. The counters survive control reconnections. The labels contain only numeric bounds or `+Inf`. Read after settling for a stable snapshot.
+
+Only owners with a matching authenticated lease record revocations. A second attachment still waiting for approval stops without contributing a second sample. They exclude network transit to Relay, meter stops, lease expiry and final settlement of writes already underway. Track client-visible closure separately. The [mixed-load lab](tools/lab/load/README.md) compares both intervals, cross-checks payload bytes and tracks open descriptors alongside process memory.
+
 ## Shared pacing
 
 [The scheduler](src/usage/pacing/mod.rs) supports preallocated shares. Each share binds an account reference and a period to a rate, burst, priority, high-speed allowance and optional reduced rate. Uploads and downloads use one aggregate bucket. Every grant also consumes the node’s independent forwarding capacity. Rates use bits per second. Bursts use bytes and cannot exceed 250 ms at the authorized rate. The authority must partition the budgets before giving another instance or role a share.

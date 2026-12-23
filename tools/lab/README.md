@@ -147,3 +147,7 @@ python3 -B tools/lab/integrated.py --check --files --metered --node-budget --ser
 [The node exercise](node_budget_lab.py) provisions a temporary, separate operator and the [pinned Server policy](https://github.com/Digital-Network-7/DN7-Server/blob/c28f93b3ed4eafa009d49ff7afd836efd4c34ce719746cf247e05bc4f897e2fc/docs/node-budget.md). No provider account is contacted. One synthetic aggregate limit covers both roles. A new observation alone cannot unlock the node. A drain prevents new grants, invalidates unused tickets and lets an existing upload finish before the original deadline. Verify the lock at the deadline, then require new evidence, an explicit resume and a new grant to download.
 
 During the second upload, stop at the hard limit while the request body is incomplete. The control revoke and meter stop race on separate connections. The test requires the matching HTTP status and error code for the first signal, a failed task, attributed cleanup, exact personal totals and no published file. Control remains available for management.
+
+## Capacity and recovery
+
+The [mixed-load driver](load/README.md) runs 1 to 32 fixed PTYs with simultaneous SFTP transfers on a private Server and two local Relay processes. See the [measured results and limitations](load/RESULTS.md) before choosing a test profile.

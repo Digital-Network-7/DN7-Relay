@@ -147,3 +147,7 @@ python3 -B tools/lab/integrated.py --check --files --metered --node-budget --ser
 [节点测试](node_budget_lab.py)预配临时独立管理员和[指定版本的 Server 策略](https://github.com/Digital-Network-7/DN7-Server/blob/c28f93b3ed4eafa009d49ff7afd836efd4c34ce719746cf247e05bc4f897e2fc/docs/node-budget.zh-CN.md)，不连接真实供应商。两个角色共用一份合成物理额度。仅提交新快照不能恢复节点。排空时拒绝新签发、撤销未用票，允许原上传在首次截止前完成。验证截止时锁停，提交新证据并明确恢复后，凭新授权下载并核对原始内容。
 
 第二次上传在请求体未传完时触及硬线。业务撤销与计量停用经独立连接发送。测试核对先收到的信号对应的 HTTP 状态和错误码、任务失败、待清理归属、个人用量精确值与未发布文件，管理连接仍可用。
+
+## 容量与资源回收
+
+[混合负载工具](load/README.zh-CN.md)使用独立的 Server 与两个本地 Relay 进程，同时运行 1 至 32 个固定程序终端和双向 SFTP 传输。选择测试档位前请阅读[实测结果和局限](load/RESULTS.zh-CN.md)。

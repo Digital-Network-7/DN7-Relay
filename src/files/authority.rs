@@ -2,7 +2,7 @@
 //! independent monotonic deadlines, renewals and an ordered durable log.
 use super::{Fault, Outcome};
 use crate::{
-    control::{Link, Role, Waiters},
+    control::{Link, Notice, Role, Waiters},
     runtime::Drain,
 };
 use dn7_protocol::{
@@ -24,17 +24,21 @@ use uuid::Uuid;
 pub(crate) struct Files;
 impl Role for Files {
     type Response = Message;
-    type Event = Lease;
+    type Event = Notice<Lease>;
     const PATH: &'static str = wire::CONTROL_PATH;
     const SLOT_METRIC: &'static str = "dn7_file_slots_used";
     fn receive(
         data: &[u8],
         pending: &mut Waiters<Message>,
-        events: &broadcast::Sender<Lease>,
+        events: &broadcast::Sender<Notice<Lease>>,
     ) -> crate::Result<()> {
+        let received = Instant::now();
         let message = wire::decode_control(Direction::Down, data)?;
         if let Body::Revoked(ids) = message.body {
-            let _ = events.send(ids);
+            let _ = events.send(Notice {
+                received,
+                event: ids,
+            });
         } else if let Some(reply) = message.request_id.and_then(|id| pending.remove(&id)) {
             let _ = reply.send(message);
         }
@@ -67,7 +71,7 @@ async fn rpc(link: &Link<Files>, id: RequestId, body: Body) -> Outcome<Body> {
 
 pub(super) struct Authority {
     control: Link<Files>,
-    events: broadcast::Receiver<Lease>,
+    events: broadcast::Receiver<Notice<Lease>>,
     epoch: Instant,
     lease: RelayLease,
 }
@@ -124,7 +128,9 @@ impl Authority {
                 _=&mut end=>return Err(Fault::Unavailable),
                 _=self.control.closed()=>return Err(Fault::Unavailable),
                 event=self.events.recv()=>{
-                    if self.lease.revoke(event.map_err(|_|Fault::Unavailable)?){
+                    let notice=event.map_err(|_|Fault::Unavailable)?;
+                    if self.lease.revoke(notice.event){
+                        self.control.revocations.stopped(notice.received);
                         return Err(Fault::Denied)
                     }
                 }

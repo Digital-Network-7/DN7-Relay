@@ -1,5 +1,6 @@
 //! One authenticated transport owns all its waiters. A reconnect gets a new
 //! mailbox and revocation stream. No request can migrate to another generation.
+mod observation;
 use crate::{Result, ws};
 use dn7_protocol::{
     ErrorCode,
@@ -7,6 +8,7 @@ use dn7_protocol::{
     v1::control::{self, RelayMessage as Up, Revoked, ServerMessage as Down},
 };
 use futures_util::{SinkExt, StreamExt};
+pub(crate) use observation::{Notice, Revocations};
 use std::{collections::HashMap, net::SocketAddr, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -36,15 +38,16 @@ pub(crate) trait Role: Clone + Send + Sync + 'static {
 pub(crate) struct Terminal;
 impl Role for Terminal {
     type Response = Down;
-    type Event = Revoked;
+    type Event = Notice<Revoked>;
     const PATH: &'static str = ws::CONTROL_PATH;
     const SLOT_METRIC: &'static str = "dn7_terminal_slots_used";
     fn receive(
         data: &[u8],
         pending: &mut Waiters,
-        events: &broadcast::Sender<Revoked>,
+        events: &broadcast::Sender<Notice<Revoked>>,
     ) -> Result<()> {
-        dispatch(control::decode_server(data)?, pending, events)
+        let received = Instant::now();
+        dispatch(control::decode_server(data)?, pending, events, received)
     }
 }
 pub(crate) type Channel = Link<Terminal>;
@@ -78,11 +81,13 @@ impl<R: Role> Clone for Link<R> {
             tx: self.tx.clone(),
             events: self.events.clone(),
             failed: self.failed.clone(),
+            revocations: self.revocations.clone(),
         }
     }
 }
 
 pub(crate) struct Link<R: Role> {
+    pub(crate) revocations: Revocations,
     tx: mpsc::Sender<Outbound<R::Response>>,
     failed: watch::Sender<bool>,
     events: broadcast::Sender<R::Event>,
@@ -164,7 +169,8 @@ impl Channel {
 fn dispatch(
     message: Down,
     pending: &mut Waiters,
-    events: &broadcast::Sender<Revoked>,
+    events: &broadcast::Sender<Notice<Revoked>>,
+    received: Instant,
 ) -> Result<()> {
     let id = match &message {
         Down::Error(e) if e.payload.fatal() => return Err("fatal control failure".into()),
@@ -173,7 +179,10 @@ fn dispatch(
         Down::Progressed(v) => Some(v.request_id),
         Down::Renewed(v) => Some(v.request_id),
         Down::Revoked(event) => {
-            let _ = events.send(*event);
+            let _ = events.send(Notice {
+                received,
+                event: *event,
+            });
             return Ok(());
         }
     };
@@ -187,10 +196,19 @@ pub(crate) async fn drive<S: AsyncRead + AsyncWrite + Unpin, R: Role>(
     sock: ws::Socket<S>,
     links: &watch::Sender<Option<Link<R>>>,
 ) -> Result<()> {
+    drive_observed(sock, links, Revocations::default()).await
+}
+
+async fn drive_observed<S: AsyncRead + AsyncWrite + Unpin, R: Role>(
+    sock: ws::Socket<S>,
+    links: &watch::Sender<Option<Link<R>>>,
+    revocations: Revocations,
+) -> Result<()> {
     let (tx, mut rx) = mpsc::channel(LIMIT);
     let (events, _) = broadcast::channel(LIMIT);
     let (failed, mut failure) = watch::channel(false);
     links.send_replace(Some(Link {
+        revocations,
         failed,
         tx,
         events: events.clone(),
@@ -268,6 +286,7 @@ pub(crate) async fn supervise<R: Role>(
     tls: TlsConnector,
     pin: Option<rustls::pki_types::CertificateDer<'static>>,
     links: watch::Sender<Option<Link<R>>>,
+    revocations: Revocations,
 ) {
     let mut retry = Duration::from_millis(250);
     loop {
@@ -300,7 +319,7 @@ pub(crate) async fn supervise<R: Role>(
             tokio::select! {
                 biased;
                 _=valid.expired()=>(),
-                _=drive(socket,&links)=>(),
+                _=drive_observed(socket,&links,revocations.clone())=>(),
             }
             if connected.elapsed() >= Duration::from_secs(30) {
                 retry = Duration::from_millis(250)
@@ -341,6 +360,7 @@ mod tests {
     async fn mandatory_notifications_fence_a_stalled_control_generation() {
         let (tx, mut rx) = mpsc::channel(1);
         let channel = Channel {
+            revocations: Default::default(),
             tx,
             failed: watch::channel(false).0,
             events: broadcast::channel(1).0,
@@ -362,6 +382,7 @@ mod tests {
     async fn matching_reply_at_deadline_is_too_late() {
         let (tx, mut rx) = mpsc::channel(1);
         let channel = Channel {
+            revocations: Default::default(),
             tx,
             failed: watch::channel(false).0,
             events: broadcast::channel(1).0,
@@ -410,6 +431,7 @@ mod tests {
         .unwrap();
         let (tx, mut rx) = mpsc::channel(1);
         let channel = Channel {
+            revocations: Default::default(),
             tx,
             failed: watch::channel(false).0,
             events: broadcast::channel(1).0,
@@ -444,6 +466,7 @@ mod tests {
     async fn unknown_denial_is_local_and_never_retried() {
         let (tx, mut rx) = mpsc::channel(1);
         let channel = Channel {
+            revocations: Default::default(),
             tx,
             failed: watch::channel(false).0,
             events: broadcast::channel(1).0,
@@ -468,7 +491,7 @@ mod tests {
         .replace("true", "false");
         let response = control::decode_server(wire.as_bytes()).unwrap();
         let mut requests = Waiters::from([(waiter.id, waiter.reply)]);
-        dispatch(response, &mut requests, &channel.events).unwrap();
+        dispatch(response, &mut requests, &channel.events, Instant::now()).unwrap();
         assert!(matches!(request.await, Err(ErrorCode::RelayUnavailable)));
         assert!(requests.is_empty() && rx.is_empty() && channel.alive());
     }
@@ -515,7 +538,7 @@ mod tests {
             peer.send(Message::text(revoked)).await.unwrap();
             let event = events.recv().await.unwrap();
             assert_eq!(
-                Down::Revoked(event),
+                Down::Revoked(event.event),
                 control::decode_server(revoked.as_bytes()).unwrap()
             );
             peer.send(Message::text(fatal)).await.unwrap();
@@ -543,12 +566,12 @@ mod tests {
         let (bt, mut br) = oneshot::channel();
         pending.insert(a, at);
         pending.insert(b, bt);
-        dispatch(deny(Some(a), false), &mut pending, &events).unwrap();
+        dispatch(deny(Some(a), false), &mut pending, &events, Instant::now()).unwrap();
         assert!(matches!(ar.await, Ok(Down::Error(_))));
         assert!(br.try_recv().is_err());
         assert_eq!(pending.len(), 1);
         for id in [Some(b), None] {
-            assert!(dispatch(deny(id, true), &mut pending, &events).is_err())
+            assert!(dispatch(deny(id, true), &mut pending, &events, Instant::now()).is_err())
         }
     }
 }

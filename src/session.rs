@@ -4,7 +4,7 @@ mod forwarding;
 pub use forwarding::{Input, Output, Pty, PtyReader, PtyWriter};
 
 use crate::{
-    control::{Channel, RPC_TIMEOUT},
+    control::{Channel, Notice, RPC_TIMEOUT},
     runtime::Drain,
     usage::{LocalBooks, Task},
     ws::Socket,
@@ -126,7 +126,7 @@ struct Owner {
     machine: RelaySession,
     drain: Drain,
     channel: Channel,
-    events: broadcast::Receiver<Revoked>,
+    events: broadcast::Receiver<Notice<Revoked>>,
     id: SessionId,
     deadline: Instant,
     grant: Option<Grant>,
@@ -138,7 +138,7 @@ struct Owner {
 }
 
 impl Owner {
-    fn revoke(&mut self, event: Revoked) -> bool {
+    fn revoke(&mut self, Notice { event, received }: Notice<Revoked>) -> bool {
         if event.session_id != self.id {
             return false;
         }
@@ -151,6 +151,11 @@ impl Owner {
         }
         self.revoke_reason = Some(event.reason);
         self.machine.stop();
+        // An attachment waiting for redemption can share the session ID
+        // with its existing owner. It must stop too, but has no lease to count.
+        if self.grant.is_some() {
+            self.channel.revocations.stopped(received);
+        }
         true
     }
     fn check(&mut self) -> Outcome<()> {
@@ -441,4 +446,61 @@ pub(crate) async fn serve<T: Target>(
             }
         })
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::{Terminal as TerminalRole, test_peer};
+    use dn7_protocol::v1::control::decode_server;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_lease_owner_counts_a_revoke_seen_during_duplicate_attachment() {
+        let (channel, mut peer) = test_peer::<TerminalRole>().await;
+        let Down::Accepted(reply) = decode_server(include_bytes!(concat!(
+            env!("DN7_CORE"),
+            "/contracts/v1/fixtures/valid/downstream/accepted.json"
+        )))
+        .unwrap() else {
+            panic!("expected grant")
+        };
+        let start = Instant::now();
+        let id = reply.payload.session_id;
+        let owner = |grant| Owner {
+            machine: RelaySession::default(),
+            drain: Drain::default(),
+            channel: channel.clone(),
+            events: channel.subscribe(),
+            id,
+            deadline: start + Duration::from_secs(20),
+            grant,
+            closing: false,
+            revoke_reason: None,
+            ready_write_pending: false,
+            books: LocalBooks::new(uuid::Uuid::new_v4()).unwrap(),
+            usage: None,
+        };
+        let mut current = owner(Some(
+            Grant::new(reply.payload, start, Duration::ZERO).unwrap(),
+        ));
+        let mut waiting = owner(None);
+        let revoked = include_str!(concat!(
+            env!("DN7_CORE"),
+            "/contracts/v1/fixtures/valid/downstream/revoked.json"
+        ));
+        peer.send(Message::text(revoked)).await.unwrap();
+        let notification = waiting.events.recv().await.unwrap();
+        let actual = current.events.recv().await.unwrap();
+        let mut stale = actual;
+        stale.event.session_lease_id = uuid::Uuid::new_v4().try_into().unwrap();
+        assert!(!current.revoke(stale));
+        assert!(waiting.revoke(notification));
+        let mut before = String::new();
+        channel.revocations.render(&mut before);
+        assert!(before.contains("_count 0\n"));
+        assert!(current.revoke(actual));
+        let mut metrics = String::new();
+        channel.revocations.render(&mut metrics);
+        assert!(metrics.contains("_count 1\n"), "{metrics}");
+    }
 }

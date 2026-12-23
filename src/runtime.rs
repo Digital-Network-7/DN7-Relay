@@ -29,6 +29,7 @@ fn probes<R: Role>(
     limit: usize,
     drain: Drain,
     books: Option<LocalBooks>,
+    revocations: control::Revocations,
 ) -> Router {
     let rx = link.clone();
     let capacity = slots.clone();
@@ -63,6 +64,7 @@ fn probes<R: Role>(
                     limit - slots.available_permits()
                 );
                 if let Some(books) = books {
+                    revocations.render(&mut metrics);
                     let Ok(totals) = books.totals() else {
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
                     };
@@ -111,6 +113,7 @@ pub async fn standby(settings: Settings) -> Result<()> {
         settings.max_sessions,
         Drain::default(),
         None,
+        control::Revocations::default(),
     );
     axum::serve(TcpListener::bind(settings.admin).await?, app).await?;
     Ok(())
@@ -299,15 +302,23 @@ async fn serve_bound<S: Service>(
     }
     let slots = Arc::new(Semaphore::new(settings.limit));
     let (links, current) = watch::channel(None::<Link<S::Control>>);
+    let revocations = control::Revocations::default();
     let app = probes(
         current.clone(),
         slots.clone(),
         settings.limit,
         drain.clone(),
         settings.policy.books(),
+        revocations.clone(),
     );
     let address = settings.control;
-    let supervise = control::supervise(address, identity.control, settings.control_pin, links);
+    let supervise = control::supervise(
+        address,
+        identity.control,
+        settings.control_pin,
+        links,
+        revocations,
+    );
     let listen = async move {
         let mut tasks = JoinSet::new();
         let announced = drain.started();

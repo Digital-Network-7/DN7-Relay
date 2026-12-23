@@ -123,6 +123,7 @@ async fn revoke_during_a_blocked_operation_drops_only_the_matching_lease() {
         lease_id: Uuid::new_v4().to_string().parse().unwrap(),
         ..lease
     };
+    let latency = guard.control.revocations.clone();
     send(&mut peer, None, Body::Revoked(other)).await;
     let task = guard.guard(&drain, pending::<Outcome<()>>());
     tokio::pin!(task);
@@ -131,6 +132,9 @@ async fn revoke_during_a_blocked_operation_drops_only_the_matching_lease() {
             .await
             .is_err()
     );
+    let mut before = String::new();
+    latency.render(&mut before);
+    assert!(before.contains("_count 0\n"));
     send(&mut peer, None, Body::Revoked(lease)).await;
     assert_eq!(
         tokio::time::timeout(Duration::from_millis(10), task)
@@ -138,6 +142,9 @@ async fn revoke_during_a_blocked_operation_drops_only_the_matching_lease() {
             .unwrap(),
         Err(Fault::Denied)
     );
+    let mut after = String::new();
+    latency.render(&mut after);
+    assert!(after.contains("_count 1\n"));
 }
 
 #[tokio::test(start_paused = true)]
