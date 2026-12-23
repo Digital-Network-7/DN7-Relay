@@ -136,17 +136,24 @@ os.execv(sys.argv[2], sys.argv[2:])
         file.stage().await.unwrap();
         file
     }
+    fn staging_files(&self) -> impl Iterator<Item = PathBuf> {
+        fs::read_dir(&self.root).unwrap().filter_map(|entry| {
+            let entry = entry.unwrap();
+            entry
+                .file_name()
+                .to_str()?
+                .starts_with(".dn7-upload-")
+                .then(|| entry.path())
+        })
+    }
+    fn only_staging_file(&self) -> PathBuf {
+        let mut files = self.staging_files();
+        let path = files.next().unwrap();
+        assert!(files.next().is_none());
+        path
+    }
     fn remnants(&self) -> usize {
-        fs::read_dir(&self.root)
-            .unwrap()
-            .filter(|e| {
-                e.as_ref()
-                    .unwrap()
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|s| s.starts_with(".dn7-upload-"))
-            })
-            .count()
+        self.staging_files().count()
     }
 }
 fn commit(g: &Grant) -> Report {
@@ -259,6 +266,44 @@ async fn interruption_length_limits_and_changed_file_never_claim_completion() {
     assert!(opened.finish().await.is_err());
 }
 
+#[tokio::test]
+async fn a_cancelled_remote_stage_cannot_be_retried_or_published() {
+    let root = Fixture::new();
+    let g = root.grant(Operation::Upload, "cancelled", 3);
+    let mut upload = root.session(&g).await.upload().await.unwrap();
+    upload.write(b"abc".to_vec()).await.unwrap();
+    {
+        // A current-thread runtime cannot complete a remote FSTAT in this
+        // first poll. Simulate the caller cancelling the in-flight operation.
+        let mut pending = std::pin::pin!(upload.stage());
+        assert!(futures_util::poll!(&mut pending).is_pending());
+    }
+    assert_eq!(upload.stage().await, Err(FileError::Order));
+    assert_eq!(upload.publish(&commit(&g)).await, Err(FileError::Order));
+    assert!(!root.root.join("cancelled").exists());
+    upload.cleanup().await.unwrap();
+    assert_eq!(root.remnants(), 0);
+}
+
+#[tokio::test]
+async fn a_failed_remote_stage_stays_failed_even_if_the_length_later_matches() {
+    let root = Fixture::new();
+    let g = root.grant(Operation::Upload, "failed", 3);
+    let mut upload = root.session(&g).await.upload().await.unwrap();
+    upload.write(b"abc".to_vec()).await.unwrap();
+    let staged = root.only_staging_file();
+    // The server's length check failed. A later matching size alone cannot
+    // prove that all of the original bytes were safely recorded.
+    fs::write(&staged, b"ab").unwrap();
+    assert_eq!(upload.stage().await, Err(FileError::Limit));
+    fs::write(&staged, b"abc").unwrap();
+    assert_eq!(upload.stage().await, Err(FileError::Order));
+    assert_eq!(upload.publish(&commit(&g)).await, Err(FileError::Order));
+    assert!(!root.root.join("failed").exists());
+    upload.cleanup().await.unwrap();
+    assert_eq!(root.remnants(), 0);
+}
+
 /// Exercise a remote file-size refusal after acknowledged bytes without
 /// allocating a full disk, changing the parent limits or requiring privileges.
 /// A write crossing the limit may have a short, unacknowledged tail. Never
@@ -290,12 +335,7 @@ async fn remote_storage_limit_never_publishes_or_overwrites_a_destination() {
         assert_eq!(upload.stage().await, Err(FileError::Order));
         assert_eq!(upload.publish(&commit(&g)).await, Err(FileError::Order));
 
-        assert_eq!(root.remnants(), 1);
-        let staged = fs::read_dir(&root.root)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .find(|path| path != &target)
-            .unwrap();
+        let staged = root.only_staging_file();
         let actual = fs::read(&staged).unwrap();
         assert!((first..=LIMIT).contains(&actual.len()));
         assert_eq!(actual[..first], vec![1; first]);
@@ -336,6 +376,7 @@ async fn reject_unsafe_components_parent_swap_and_invalid_utf8_without_lossy_loo
         staged.publish(&commit(&g)).await,
         Err(FileError::UnsafeEntry)
     );
+    assert_eq!(staged.publish(&commit(&g)).await, Err(FileError::Order));
     assert!(staged.cleanup().await.is_err());
     assert!(!other.root.join("file").exists());
     let bytes = std::ffi::OsString::from_vec(vec![b'x', 0xff]);

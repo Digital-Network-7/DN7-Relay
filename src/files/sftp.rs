@@ -299,9 +299,7 @@ impl FileSession {
             target,
             handle: Some(handle),
             offset: 0,
-            staged: false,
-            interrupted: false,
-            publication: None,
+            state: UploadState::Writing,
         })
     }
 }
@@ -379,6 +377,16 @@ pub enum Publication {
     Uncertain,
 }
 
+// Enter Interrupted before every fallible remote write or verification.
+// A future dropped at an await point cannot advance its caller to Staged.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum UploadState {
+    Writing,
+    Interrupted,
+    Staged,
+    Publication(Publication),
+}
+
 pub struct Upload {
     remote: Remote,
     grant: Grant,
@@ -386,9 +394,7 @@ pub struct Upload {
     target: String,
     handle: Option<SftpHandle>,
     offset: u64,
-    staged: bool,
-    interrupted: bool,
-    publication: Option<Publication>,
+    state: UploadState,
 }
 
 impl Upload {
@@ -399,7 +405,7 @@ impl Upload {
     /// must stop using the handle after a failed or cancelled write.
     pub async fn write(&mut self, data: Vec<u8>) -> Result<()> {
         let handle = self.handle.as_ref().ok_or(FileError::Order)?;
-        if self.interrupted {
+        if self.state != UploadState::Writing {
             return Err(FileError::Order);
         }
         if data.is_empty()
@@ -409,9 +415,9 @@ impl Upload {
             return Err(FileError::Limit);
         }
         let bytes = data.len() as u64;
-        self.interrupted = true;
+        self.state = UploadState::Interrupted;
         self.remote.io.write(handle, self.offset, data).await?;
-        self.interrupted = false;
+        self.state = UploadState::Writing;
         self.offset += bytes;
         Ok(())
     }
@@ -425,15 +431,17 @@ impl Upload {
         Ok(())
     }
 
-    /// Complete the remote staging file, including successful close.
+    /// Complete the remote staging file, including successful close. Once
+    /// remote verification starts, errors and cancellation allow only cleanup.
     pub async fn stage(&mut self) -> Result<()> {
-        if self.interrupted {
+        if self.state != UploadState::Writing {
             return Err(FileError::Order);
         }
         if self.offset != self.grant.max_bytes.get() {
             return Err(FileError::Limit);
         }
         let handle = self.handle.as_ref().ok_or(FileError::Order)?;
+        self.state = UploadState::Interrupted;
         let attrs = self.remote.io.fstat(handle).await?.attrs;
         if !attrs.is_regular() || attrs.size != Some(self.offset) {
             return Err(FileError::Limit);
@@ -444,7 +452,7 @@ impl Upload {
         let handle = self.handle.take().ok_or(FileError::Order)?;
         self.remote.io.close(handle).await?;
         self.verify_temp().await?;
-        self.staged = true;
+        self.state = UploadState::Staged;
         Ok(())
     }
 
@@ -452,7 +460,7 @@ impl Upload {
     /// parent components and the staged file again, without pre-checking the
     /// destination for existence. Only an atomic no-clobber link can win.
     pub async fn publish(&mut self, ack: &wire::Report) -> Result<Publication> {
-        if !self.staged || self.publication.is_some() {
+        if self.state != UploadState::Staged {
             return Err(FileError::Order);
         }
         if ack.phase != wire::Phase::Committing
@@ -463,11 +471,12 @@ impl Upload {
         {
             return Err(FileError::Denied);
         }
+        self.state = UploadState::Interrupted;
         if self.remote.resolve(&self.grant.path, false).await? != self.target {
             return Err(FileError::UnsafeEntry);
         }
         self.verify_temp().await?;
-        self.publication = Some(Publication::Uncertain);
+        self.state = UploadState::Publication(Publication::Uncertain);
         let outcome = match self
             .remote
             .io
@@ -488,14 +497,14 @@ impl Upload {
             }
             Err(_) => Publication::Uncertain,
         };
-        self.publication = Some(outcome);
+        self.state = UploadState::Publication(outcome);
         Ok(outcome)
     }
 
     /// Best effort, only on this live authenticated connection and under
     /// current authorization. Never remove the destination or follow a link.
     pub async fn cleanup(mut self) -> Result<()> {
-        if self.publication == Some(Publication::Uncertain) {
+        if self.state == UploadState::Publication(Publication::Uncertain) {
             return Err(FileError::Order);
         }
         if let Some(handle) = self.handle.take() {
