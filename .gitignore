@@ -1,0 +1,12 @@
+# Local files
+.DS_Store
+._*
+Thumbs.db
+*.swp
+*.log
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
