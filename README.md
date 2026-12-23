@@ -21,7 +21,7 @@ sh scripts/core.sh prepare
 cargo fetch --locked
 ```
 
-[core.lock](core.lock) pins the [DN7 Core v0.1.0-rc.1](https://github.com/Digital-Network-7/DN7-Core/tree/v0.1.0-rc.1) terminal baseline and the [Transfer V1 revision](https://github.com/Digital-Network-7/DN7-Core/tree/70b8294ea89e2c4a35fc8a59418c45137d1853a23de4388cb607bcbdf5c533e9). `prepare` checks the annotated tag, full SHA-256 commit IDs, ancestry on main and unchanged terminal contracts and shared types. It creates `.deps/DN7-Core-70b8294ea89e` only if absent, leaving older dependencies intact. The Cargo manifest selects a versioned path. Both binaries use the verified directory for compile-time fixtures. [Cargo.lock](Cargo.lock) alone cannot verify the Core revision.
+[core.lock](core.lock) pins the [DN7 Core v0.1.0-rc.1](https://github.com/Digital-Network-7/DN7-Core/tree/v0.1.0-rc.1) terminal baseline, the [Route V1 revision](https://github.com/Digital-Network-7/DN7-Core/tree/da2a7755dfe41e9ff8b3ecaaab4f2d6018ce80e47526023ae3501bd47d46d83e/contracts/route/v1) and the [Transfer V1 revision](https://github.com/Digital-Network-7/DN7-Core/tree/70b8294ea89e2c4a35fc8a59418c45137d1853a23de4388cb607bcbdf5c533e9). `prepare` checks the annotated tag, full SHA-256 commit IDs, ancestry on main and unchanged terminal contracts and shared types. It also verifies that the file and Agent contracts are unchanged between the Transfer and Route revisions. It creates `.deps/DN7-Core-da2a7755dfe4` only if absent, leaving older dependencies intact. The Cargo manifest selects a versioned path. Both binaries use the verified directory for compile-time fixtures. [Cargo.lock](Cargo.lock) alone cannot verify the Core revision.
 
 With the toolchain and dependencies cached, these checks run offline. The process tests need permission to open local loopback sockets.
 
@@ -65,7 +65,7 @@ Blocks are limited to 32 KiB and lower advertised server limits. Uploads use an 
 
 ## Production binary
 
-Build only the production package with `cargo build --frozen --release -p dn7-relay --bin dn7-relay`. All modes refuse startup if the [node settings](src/config.rs) or required [TLS material](src/tls.rs) are missing or invalid.
+Build only the production package with `cargo build --frozen --release -p dn7-relay --bin dn7-relay`. Each role validates its own configuration and [TLS identity](src/tls.rs) before opening listeners. Run the process tests as an unprivileged user.
 
 | Command | Behavior |
 | --- | --- |
@@ -73,8 +73,9 @@ Build only the production package with `cargo build --frozen --release -p dn7-re
 | `dn7-relay --standby <dir>` | Serve HTTP probes on the configured loopback admin address. `/livez` returns 200, `/readyz` stays at 503 and `/metrics` exposes control connectivity and occupied slots. |
 | `dn7-relay --local <dir>` | Accept pinned loopback sessions after a single-boot claim, private signer checks and a successful control connection. |
 | `dn7-relay --local-files <dir>` | Serve HTTPS file requests on an independent, loopback-only instance and a separately authenticated Transfer V1 control stream. |
+| `dn7-relay --local-routes <dir>` | Accept Agent standby connections on a dedicated loopback instance with its own mTLS policy. |
 
-The directory must contain `node.json`, `terminal.der`, `terminal.key`, `instance.der`, `instance.key` and `control-ca.der`. Certificates use DER and private keys use PKCS#8 DER. Only `--local` admits interactive sessions. The file role requires its own directory, instance, certificate authorities and signer. For an isolated end-to-end run, see [the workspace test](tools/lab/README.md#real-server-and-openssh). Keep test tools and temporary credentials out of production deployments.
+Except for the separate Agent role, the directory must contain `node.json`, `terminal.der`, `terminal.key`, `instance.der`, `instance.key` and `control-ca.der`. Certificates use DER and private keys use PKCS#8 DER. Only `--local` admits interactive sessions. The file role requires its own directory, instance, certificate authorities and signer. For an isolated end-to-end run, see [the workspace test](tools/lab/README.md#real-server-and-openssh). Keep test tools and temporary credentials out of production deployments.
 
 The local node also requires `instance.id`, `admission.json` and a dedicated `signer.sock` in a private directory owned by the unprivileged service user. The [provisioning example](tools/lab/integrated.py) creates separate directories for Server, Relay and browser. Each admitted target binds a device and version, identity reference, local port, login name, Ed25519 host fingerprint, user public key and budget reference. The SSH adapter contacts the signer only after authenticating the server. No fallback to the user's SSH agent is permitted. This is a single-machine integration mode. It requires trusted local provisioning and a fresh enrollment after a restart. Dynamic registration, user key delivery and public destinations remain separate work.
 
@@ -85,6 +86,18 @@ The [file service](src/files/service.rs) checks the destination, origin, request
 A private `files.json` supplements `admission.json` with a one-to-one device mapping, identity version, approved absolute starting directory, directory reference, allowed operations and maximum content bytes. The [local provisioning example](tools/lab/file_lab.py) creates the paired Server and Relay files in one run. The [enrollment checks](https://github.com/Digital-Network-7/DN7-Core/blob/70b8294ea89e2c4a35fc8a59418c45137d1853a23de4388cb607bcbdf5c533e9/contracts/transfer/v1/README.md#static-file-enrollment) bind the approved endpoints, account budget, SSH settings, local root, public key and operations. Both roles must verify the same reference. A checksum detects accidental drift. Keep the provisioning process and files trusted. The terminal role refuses any directory containing file policy. The Relay reports the initial streaming state before SSH login. It checks the authenticated, matching acknowledgment of each progress update, including the full byte count before publishing. An expired lease, closed control generation, revocation or lost report acknowledgment fences further file traffic. A lost acknowledgment after commit intent can leave the outcome uncertain.
 
 The file role exposes `dn7_file_slots_used` and the same directional payload counters on its own private metrics endpoint. Upload counts acknowledged SFTP writes. Download counts completed client transport writes. A conflict can prevent publication after content was transferred. Closing a PTY leaves an independently authorized transfer running. Use [the file test](tools/lab/README.md#file-workspace) to verify these behaviors. This local setup has independent per-process counters. Cross-role allocation and durable billing remain separate work.
+
+## Agent standby
+
+[Route V1](https://github.com/Digital-Network-7/DN7-Core/tree/da2a7755dfe41e9ff8b3ecaaab4f2d6018ce80e47526023ae3501bd47d46d83e/contracts/route/v1) proves reachability for one Server assignment. Agent asks Server first, then connects once to the assigned Relay. [Relay](src/routes/mod.rs) requires the approved client certificate, the exact peer, Relay and instance IDs, and successful redemption on the current Server control connection. It sends the challenge to Agent. Server must still confirm the proof on the original Agent connection. Only ping, pong and close frames may follow. This role has no terminal access, file service or proxy destination.
+
+The [standby configuration](src/routes/policy.rs) lives in a dedicated private directory owned by the unprivileged service user. All files must be private regular files, one link each. Provision fresh material at each boot. A successful claim creates `instance.claimed`. Keep the previous directory for diagnosis and never reuse the claim.
+
+- `routes.json` contains `relay_id`, `instance_id`, distinct `127.0.0.1` addresses with unprivileged ports for `control`, `standby` and `admin`, `max_standby` (1–128) and `peers` (1–256 entries). Each entry binds `peer_id` to a `certificate` file named `<peer_id>.der`.
+- Control requires `control-ca.der`, the pinned Server leaf `control.der`, `instance.der` and `instance.key`. Standby requires its own `standby-ca.der`, `standby.der`, `standby.key` and the pinned peer leaves. Each role must use a distinct key. Client common names must match `<instance_id>.instance` or `<peer_id>.peer` as an additional provisioning check.
+- The Relay renews from the original request time. The earliest of expiration, revocation, loss of control, missing pong, peer departure and drain ends the connection. A failed mandatory loss notification retires the control generation. No tickets or proofs carry over to another connection.
+
+The private admin port exposes `/livez`, `/readyz` and `/metrics`. The `dn7_standby_slots_used` gauge includes handshakes. Server owns the confirmed route state. Run `cargo test --frozen -p dn7-relay --test routes` for [process-level mTLS checks](tests/routes.rs) and `cargo test --frozen -p dn7-relay --lib routes::` for [virtual-time regressions](src/routes/tests.rs).
 
 ## Related projects
 

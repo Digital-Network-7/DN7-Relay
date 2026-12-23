@@ -16,3 +16,6 @@ pub mod managed;
 
 pub mod files;
 pub mod usage;
+
+#[cfg(unix)]
+pub mod routes;

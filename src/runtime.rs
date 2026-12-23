@@ -11,7 +11,7 @@ use crate::{
 };
 use axum::{Router, http::StatusCode, routing::get};
 pub use drain::Drain;
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
     sync::{Semaphore, watch},
@@ -109,30 +109,78 @@ pub async fn run<T: Target>(
 }
 
 pub(crate) type Transport = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
-pub(crate) struct Context<R: Role> {
+/// Browser sessions and Agent standby have different admission policies.
+/// Standby has no browser origin or payload budget, by construction.
+#[derive(Clone)]
+pub(crate) struct Browser {
+    pub(crate) books: LocalBooks,
+    pub(crate) origin: String,
+}
+pub(crate) trait Admission: Clone + Send + Sync + 'static {
+    fn books(&self) -> Option<LocalBooks> {
+        None
+    }
+}
+impl Admission for Browser {
+    fn books(&self) -> Option<LocalBooks> {
+        Some(self.books.clone())
+    }
+}
+impl Admission for () {}
+
+pub(crate) struct Listeners<P: Admission> {
+    pub(crate) data: SocketAddr,
+    pub(crate) control: SocketAddr,
+    pub(crate) control_pin: Option<rustls::pki_types::CertificateDer<'static>>,
+    pub(crate) admin: SocketAddr,
+    pub(crate) limit: usize,
+    pub(crate) policy: P,
+}
+impl Listeners<Browser> {
+    fn browser(settings: Settings, books: LocalBooks) -> Result<Self> {
+        settings.validate()?;
+        Ok(Self {
+            data: settings.terminal,
+            control: settings.control,
+            control_pin: None,
+            admin: settings.admin,
+            limit: settings.max_sessions,
+            policy: Browser {
+                books,
+                origin: settings.web_origin,
+            },
+        })
+    }
+}
+
+pub(crate) struct Context<R: Role, P: Admission = Browser> {
     pub(crate) link: Link<R>,
     pub(crate) drain: Drain,
-    pub(crate) books: LocalBooks,
     pub(crate) expected: String,
-    pub(crate) origin: String,
+    pub(crate) policy: P,
 }
 
 pub(crate) trait Service: Clone + Send + Sync + 'static {
     type Control: Role;
-    fn serve(self, io: Transport, ctx: Context<Self::Control>) -> impl Future<Output = ()> + Send;
+    type Policy: Admission;
+    fn serve(
+        self,
+        io: Transport,
+        ctx: Context<Self::Control, Self::Policy>,
+    ) -> impl Future<Output = ()> + Send;
 }
 
 #[derive(Clone)]
 struct TerminalService<T>(T);
 impl<T: Target> Service for TerminalService<T> {
     type Control = Terminal;
+    type Policy = Browser;
     async fn serve(self, io: Transport, ctx: Context<Terminal>) {
         let Context {
             link,
             drain,
-            books,
             expected,
-            origin,
+            policy: Browser { books, origin },
         } = ctx;
         let socket = tokio::select! {
             biased;
@@ -149,28 +197,28 @@ impl<T: Target> Service for TerminalService<T> {
 }
 
 #[cfg(unix)]
-pub(crate) async fn run_service<S: Service>(
+pub(crate) async fn run_service<S: Service<Policy = Browser>>(
     settings: Settings,
     identity: Identity,
     service: S,
     books: LocalBooks,
 ) -> Result<()> {
+    run_listeners(Listeners::browser(settings, books)?, identity, service).await
+}
+
+#[cfg(unix)]
+pub(crate) async fn run_listeners<S: Service>(
+    settings: Listeners<S::Policy>,
+    identity: Identity,
+    service: S,
+) -> Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let drain = Drain::default();
-    settings.validate()?;
-    let public = TcpListener::bind(settings.terminal).await?;
+    let public = TcpListener::bind(settings.data).await?;
     let admin = TcpListener::bind(settings.admin).await?;
-    let relay = serve_bound(
-        settings,
-        identity,
-        service,
-        drain.clone(),
-        books,
-        public,
-        admin,
-    );
+    let relay = serve_bound(settings, identity, service, drain.clone(), public, admin);
     tokio::pin!(relay);
     for grace in [Drain::MAX_GRACE, Duration::ZERO] {
         tokio::select! {
@@ -208,11 +256,10 @@ pub async fn run_bound<T: Target>(
     admin: TcpListener,
 ) -> Result<()> {
     serve_bound(
-        settings,
+        Listeners::browser(settings, books)?,
         identity,
         TerminalService(target),
         drain,
-        books,
         public,
         admin,
     )
@@ -220,29 +267,27 @@ pub async fn run_bound<T: Target>(
 }
 
 async fn serve_bound<S: Service>(
-    settings: Settings,
+    settings: Listeners<S::Policy>,
     identity: Identity,
     service: S,
     drain: Drain,
-    books: LocalBooks,
     public: TcpListener,
     admin: TcpListener,
 ) -> Result<()> {
-    settings.validate()?;
-    if public.local_addr()? != settings.terminal || admin.local_addr()? != settings.admin {
+    if public.local_addr()? != settings.data || admin.local_addr()? != settings.admin {
         return Err("listener differs from node settings".into());
     }
-    let slots = Arc::new(Semaphore::new(settings.max_sessions));
+    let slots = Arc::new(Semaphore::new(settings.limit));
     let (links, current) = watch::channel(None::<Link<S::Control>>);
     let app = probes(
         current.clone(),
         slots.clone(),
-        settings.max_sessions,
+        settings.limit,
         drain.clone(),
-        Some(books.clone()),
+        settings.policy.books(),
     );
     let address = settings.control;
-    let supervise = control::supervise(address, identity.control, links);
+    let supervise = control::supervise(address, identity.control, settings.control_pin, links);
     let listen = async move {
         let mut tasks = JoinSet::new();
         let announced = drain.started();
@@ -264,10 +309,9 @@ async fn serve_bound<S: Service>(
                     };
                     let drain = drain.clone();
                     let tls = identity.terminal.clone();
-                    let expected = settings.terminal.to_string();
-                    let origin = settings.web_origin.clone();
+                    let expected = settings.data.to_string();
+                    let policy = settings.policy.clone();
                     let adapter = service.clone();
-                    let books=books.clone();
                     tasks.spawn(async move {
                         let _slot = permit;
                         let transport = tokio::select! {
@@ -277,7 +321,7 @@ async fn serve_bound<S: Service>(
                             v = timeout(Duration::from_secs(5),tls.accept(tcp)) => v,
                         };
                         if let Ok(Ok(io))=transport && channel.alive() {
-                            adapter.serve(io,Context{link:channel,drain,books,expected,origin}).await;
+                            adapter.serve(io,Context{link:channel,drain,expected,policy}).await;
                         }
                     });
                 }

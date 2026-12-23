@@ -48,6 +48,23 @@ impl Role for Terminal {
     }
 }
 pub(crate) type Channel = Link<Terminal>;
+enum Outbound<D> {
+    Call(Request<D>),
+    Notify {
+        data: Vec<u8>,
+        sent: oneshot::Sender<()>,
+    },
+}
+#[cfg(test)]
+impl<D> Outbound<D> {
+    fn call(self) -> Request<D> {
+        let Self::Call(r) = self else {
+            panic!("request expected")
+        };
+        r
+    }
+}
+
 struct Request<D> {
     deadline: Instant,
     id: RequestId,
@@ -60,12 +77,14 @@ impl<R: Role> Clone for Link<R> {
         Self {
             tx: self.tx.clone(),
             events: self.events.clone(),
+            failed: self.failed.clone(),
         }
     }
 }
 
 pub(crate) struct Link<R: Role> {
-    tx: mpsc::Sender<Request<R::Response>>,
+    tx: mpsc::Sender<Outbound<R::Response>>,
+    failed: watch::Sender<bool>,
     events: broadcast::Sender<R::Event>,
 }
 
@@ -80,7 +99,22 @@ impl<R: Role> Link<R> {
         self.tx.closed().await
     }
     pub(crate) fn alive(&self) -> bool {
-        !self.tx.is_closed()
+        !self.tx.is_closed() && !*self.failed.borrow()
+    }
+    /// For a mandatory one-way notification, either complete a bounded
+    /// write on the original link or retire that entire control generation.
+    pub(crate) async fn notify(&self, data: Vec<u8>) {
+        let (sent, rx) = oneshot::channel();
+        let send = async {
+            self.tx
+                .send(Outbound::Notify { data, sent })
+                .await
+                .map_err(|_| ())?;
+            rx.await.map_err(|_| ())
+        };
+        if !matches!(timeout(RPC_TIMEOUT, send).await, Ok(Ok(()))) {
+            self.failed.send_replace(true);
+        }
     }
     pub(crate) async fn rpc(
         &self,
@@ -90,12 +124,12 @@ impl<R: Role> Link<R> {
         let deadline = Instant::now() + RPC_TIMEOUT;
         let (reply, rx) = oneshot::channel();
         self.tx
-            .try_send(Request {
+            .try_send(Outbound::Call(Request {
                 deadline,
                 id,
                 data,
                 reply,
-            })
+            }))
             .map_err(|_| ErrorCode::RelayUnavailable)?;
         let response = tokio::time::timeout_at(deadline, rx)
             .await
@@ -155,7 +189,9 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin, R: Role>(
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::channel(LIMIT);
     let (events, _) = broadcast::channel(LIMIT);
+    let (failed, mut failure) = watch::channel(false);
     links.send_replace(Some(Link {
+        failed,
         tx,
         events: events.clone(),
     }));
@@ -184,7 +220,15 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin, R: Role>(
         loop {
             let outbound = tokio::select! {
                 request = rx.recv() => {
-                    let r = request.ok_or("connection owner ended")?;
+                    let r = match request.ok_or("connection owner ended")?{
+                        Outbound::Call(r)=>r,
+                        Outbound::Notify{data,sent}=>{
+                            let frame=Message::Text(String::from_utf8(data)?.into());
+                            timeout(RPC_TIMEOUT,sink.send(frame)).await??;
+                            let _=sent.send(());
+                            continue
+                        }
+                    };
                     if r.reply.is_closed() || Instant::now() >= r.deadline {
                         continue;
                     }
@@ -205,6 +249,8 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin, R: Role>(
         }
     };
     tokio::select! {
+        biased;
+        _=failure.changed()=>Err("control generation stopped".into()),
         result = read => result,
         result = write => result,
     }
@@ -213,6 +259,7 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin, R: Role>(
 pub(crate) async fn supervise<R: Role>(
     addr: SocketAddr,
     tls: TlsConnector,
+    pin: Option<rustls::pki_types::CertificateDer<'static>>,
     links: watch::Sender<Option<Link<R>>>,
 ) {
     let mut retry = Duration::from_millis(250);
@@ -220,14 +267,34 @@ pub(crate) async fn supervise<R: Role>(
         let open = async {
             let stream = TcpStream::connect(addr).await?;
             let stream = tls.connect(addr.ip().into(), stream).await?;
+            let [server] = stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .ok_or("control identity missing")?
+            else {
+                return Err("ambiguous control peer".into());
+            };
+            if pin.as_ref().is_some_and(|leaf| leaf != server) {
+                return Err("unexpected control identity".into());
+            }
+            let (valid, _) = crate::tls::validity::Window::read(
+                server.as_ref(),
+                crate::tls::validity::Role::Server,
+            )?;
             let url = format!("wss://{addr}{}", R::PATH);
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
                 ws::control(stream, &url, R::PATH).await?,
-            )
+                valid,
+            ))
         };
-        if let Ok(Ok(socket)) = timeout(RPC_TIMEOUT, open).await {
+        if let Ok(Ok((socket, valid))) = timeout(RPC_TIMEOUT, open).await {
             let connected = Instant::now();
-            let _ = drive(socket, &links).await;
+            tokio::select! {
+                biased;
+                _=valid.expired()=>(),
+                _=drive(socket,&links)=>(),
+            }
             if connected.elapsed() >= Duration::from_secs(30) {
                 retry = Duration::from_millis(250)
             }
@@ -264,10 +331,32 @@ mod tests {
     use super::*;
     use dn7_protocol::{ErrorPayload, v1::Failure};
     #[tokio::test(start_paused = true)]
+    async fn mandatory_notifications_fence_a_stalled_control_generation() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let channel = Channel {
+            tx,
+            failed: watch::channel(false).0,
+            events: broadcast::channel(1).0,
+        };
+        let observer = channel.clone();
+        let job = tokio::spawn(async move { channel.notify(Vec::new()).await });
+        let write = rx.recv().await.unwrap();
+        assert!(observer.alive());
+        tokio::time::advance(RPC_TIMEOUT).await;
+        job.await.unwrap();
+        assert!(!observer.alive());
+        let Outbound::Notify { sent, .. } = write else {
+            panic!()
+        };
+        assert!(sent.send(()).is_err());
+        assert!(!observer.alive());
+    }
+    #[tokio::test(start_paused = true)]
     async fn matching_reply_at_deadline_is_too_late() {
         let (tx, mut rx) = mpsc::channel(1);
         let channel = Channel {
             tx,
+            failed: watch::channel(false).0,
             events: broadcast::channel(1).0,
         };
         let request = control::decode_relay(include_bytes!(concat!(
@@ -285,7 +374,7 @@ mod tests {
         let pending = tokio::select! {
             biased;
             _ = &mut op => panic!("early completion"),
-            r = rx.recv() => r.unwrap(),
+            r = rx.recv() => r.unwrap().call(),
         };
         tokio::time::advance(RPC_TIMEOUT).await;
         assert!(pending.reply.send(response).is_ok());
@@ -315,6 +404,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let channel = Channel {
             tx,
+            failed: watch::channel(false).0,
             events: broadcast::channel(1).0,
         };
         tokio::time::advance(Duration::from_secs(20)).await;
@@ -328,7 +418,7 @@ mod tests {
         let waiter = tokio::select! {
             biased;
             _ = &mut renewal => panic!("early completion"),
-            op = rx.recv() => op.unwrap()
+            op = rx.recv() => op.unwrap().call()
         };
         drop(rx);
         tokio::time::advance(Duration::from_secs(3)).await;
@@ -348,6 +438,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let channel = Channel {
             tx,
+            failed: watch::channel(false).0,
             events: broadcast::channel(1).0,
         };
         let msg = control::decode_relay(include_bytes!(concat!(
@@ -360,7 +451,7 @@ mod tests {
         let waiter = tokio::select! {
             biased;
             _ = &mut request => panic!("early completion"),
-            op = rx.recv() => op.unwrap()
+            op = rx.recv() => op.unwrap().call()
         };
         let wire = include_str!(concat!(
             env!("DN7_CORE"),
@@ -392,12 +483,12 @@ mod tests {
         let mut events = link.subscribe();
         let (reply, mut rx) = oneshot::channel();
         link.tx
-            .try_send(Request {
+            .try_send(Outbound::Call(Request {
                 deadline: Instant::now() + RPC_TIMEOUT,
                 id: RequestId::try_from(uuid::Uuid::new_v4()).unwrap(),
                 data: vec![b'x'; 8192],
                 reply,
-            })
+            }))
             .unwrap();
         tokio::task::yield_now().await;
         assert_eq!(link.tx.capacity(), LIMIT);

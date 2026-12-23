@@ -13,7 +13,7 @@ case "$*" in
     *) echo "usage: sh scripts/core.sh prepare|check|path" >&2; exit 2 ;;
 esac
 
-# The lock is data. Accept exactly these six fields, with full SHA-256 IDs.
+# The lock is data. Accept exactly these eight fields, with full SHA-256 IDs.
 repo=https://github.com/Digital-Network-7/DN7-Core.git
 tag=v0.1.0-rc.1
 ref=refs/tags/$tag
@@ -23,12 +23,13 @@ core=$(sed -n 's@^dn7-protocol = { path = "\(\.deps/DN7-Core-[a-f0-9]*\)/crates/
 [ "${#core}" -eq 27 ] || fail "expected a single versioned Core workspace dependency"
 [ -f core.lock ] && [ ! -L core.lock ] || fail "missing or invalid core.lock"
 base=$(sed -n 's/^commit=//p' core.lock)
-commit=$(sed -n 's/^transfer_commit=//p' core.lock)
-case "$base$commit" in
+transfer=$(sed -n 's/^transfer_commit=//p' core.lock)
+commit=$(sed -n 's/^route_commit=//p' core.lock)
+case "$base$transfer$commit" in
     *[!0-9a-f]*) fail "invalid commit in core.lock" ;;
 esac
-[ "${#base}" -eq 64 ] && [ "${#commit}" -eq 64 ] || fail "expected full SHA-256 commit in core.lock"
-printf 'repository=%s\ntag=%s\ncommit=%s\nprotocol=V1\ntransfer_commit=%s\ntransfer_protocol=V1\n' "$repo" "$tag" "$base" "$commit" |
+[ "${#base}" -eq 64 ] && [ "${#transfer}" -eq 64 ] && [ "${#commit}" -eq 64 ] || fail "expected full SHA-256 commit in core.lock"
+printf 'repository=%s\ntag=%s\ncommit=%s\nprotocol=V1\ntransfer_commit=%s\ntransfer_protocol=V1\nroute_commit=%s\nroute_protocol=V1\n' "$repo" "$tag" "$base" "$transfer" "$commit" |
     cmp -s - core.lock || fail "invalid core.lock (expected DN7-Core $tag, protocol V1)"
 
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
@@ -40,17 +41,27 @@ check_tag() {
         fail "missing annotated tag $tag"
     [ "$(git -C "$1" rev-parse --verify "$ref^{commit}")" = "$base" ] ||
         fail "$tag does not point at the locked terminal baseline"
-    git -C "$1" merge-base --is-ancestor "$base" "$commit" ||
+    git -C "$1" merge-base --is-ancestor "$base" "$transfer" ||
         fail "Transfer revision must descend from the terminal baseline"
+    git -C "$1" merge-base --is-ancestor "$transfer" "$commit" ||
+        fail "Route revision must descend from the transfer baseline"
     git -C "$1" merge-base --is-ancestor "$commit" refs/remotes/origin/main ||
-        fail "Transfer revision is absent from fetched main history"
+        fail "Route revision is absent from fetched main history"
     git -C "$1" diff --quiet --no-ext-diff "$base" "$commit" -- \
         contracts/v1 crates/dn7-protocol/src/v1 crates/dn7-types ||
         fail "terminal V1 or shared type definitions diverge from baseline"
-    git -C "$1" cat-file -e "$commit:crates/dn7-protocol/src/transfer/v1/mod.rs" ||
+    git -C "$1" cat-file -e "$transfer:crates/dn7-protocol/src/transfer/v1/mod.rs" ||
         fail "missing Transfer V1"
-    git -C "$1" cat-file -e "$commit:crates/dn7-protocol/src/transfer/enrollment.rs" ||
+    git -C "$1" cat-file -e "$transfer:crates/dn7-protocol/src/transfer/enrollment.rs" ||
         fail "missing file enrollment"
+    git -C "$1" diff --quiet --no-ext-diff "$transfer" "$commit" -- \
+        contracts/transfer contracts/agent crates/dn7-protocol/src/transfer crates/dn7-protocol/src/agent ||
+        fail "transfer or agent contracts diverge from baseline"
+    git -C "$1" cat-file -e "$commit:crates/dn7-protocol/src/route/v1/mod.rs" ||
+        fail "missing Route V1"
+    short=$(printf '%.12s' "$commit")
+    [ "$core" = ".deps/DN7-Core-$short" ] || fail "dependency directory does not match the Route revision"
+    grep -Fxq "exclude = [\"$core\"]" Cargo.toml || fail "workspace exclusion differs from Core revision"
 }
 
 check_tree() (
@@ -98,4 +109,4 @@ if [ "$1" = path ]; then
     (cd "$core" && pwd -P)
     exit 0
 fi
-printf 'Core %s terminal baseline and Transfer V1 verified at %s\n' "$tag" "$commit"
+printf 'Core %s terminal baseline, Transfer V1 and Route V1 verified at %s\n' "$tag" "$commit"

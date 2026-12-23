@@ -149,6 +149,9 @@ impl LocalNode {
             "api.key",
             "relay.json",
             "transfer.json",
+            "routes.json",
+            "standby.key",
+            "standby.der",
             "control.der",
             "account.json",
         ] {
@@ -229,14 +232,7 @@ impl LocalNode {
     /// Reserve a provisioned boot once. A new process needs a fresh
     /// certificate, registration and directory even after a crash.
     pub fn claim(&self) -> Result<()> {
-        fs::OpenOptions::new()
-            .create_new(true)
-            .mode(0o600)
-            .write(true)
-            .open(self.socket.with_file_name("instance.claimed"))?
-            .sync_all()?;
-        fs::File::open(self.socket.parent().ok_or("invalid signer path")?)?.sync_all()?;
-        Ok(())
+        claim(self.socket.parent().ok_or("invalid signer path")?)
     }
 
     fn entry(&self, grant: &Accepted) -> std::result::Result<&Entry, ErrorCode> {
@@ -245,6 +241,19 @@ impl LocalNode {
             .filter(|e| e.matches(grant))
             .ok_or(AuthInvalidGrant)
     }
+}
+
+/// Reserve this instance once for its configured role. Keep the durable
+/// marker on abnormal exits so a restart cannot assume a prior identity.
+pub(crate) fn claim(dir: &Path) -> Result<()> {
+    fs::OpenOptions::new()
+        .create_new(true)
+        .mode(0o600)
+        .write(true)
+        .open(dir.join("instance.claimed"))?
+        .sync_all()?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 impl Policy for LocalNode {

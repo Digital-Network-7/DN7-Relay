@@ -60,6 +60,7 @@ fn valid(request: &Request, host: &str, path: &str, origin: Option<&str>) -> boo
     uri.scheme().is_none()
         && uri.authority().is_none()
         && uri.query().is_none()
+        && (origin.is_some() || !h.contains_key("sec-websocket-extensions"))
         && uri.path() == path
         && h.get_all("host")
             .iter()
@@ -98,7 +99,26 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     path: &str,
     origin: Option<&str>,
 ) -> Result<Socket<S>, Rejected> {
-    if host.is_empty() || path != route(origin) || origin == Some("") {
+    if path != route(origin) {
+        return Err(Rejected);
+    }
+    accept_exact(io, host, path, origin).await
+}
+
+pub(crate) async fn standby<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
+    io: S,
+    host: &str,
+) -> Result<Socket<S>, Rejected> {
+    accept_exact(io, host, dn7_protocol::route::v1::STANDBY_PATH, None).await
+}
+
+async fn accept_exact<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
+    io: S,
+    host: &str,
+    path: &str,
+    origin: Option<&str>,
+) -> Result<Socket<S>, Rejected> {
+    if host.is_empty() || origin == Some("") {
         return Err(Rejected);
     }
     // Browsers advertise extensions by default. Never echo an offer.
@@ -141,7 +161,9 @@ pub(crate) async fn control<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
 ) -> Result<Socket<S>, Rejected> {
     if !matches!(
         path,
-        CONTROL_PATH | dn7_protocol::transfer::v1::CONTROL_PATH
+        CONTROL_PATH
+            | dn7_protocol::transfer::v1::CONTROL_PATH
+            | dn7_protocol::route::v1::CONTROL_PATH
     ) {
         return Err(Rejected);
     }

@@ -30,8 +30,9 @@ pub async fn run(directory: &Path) -> crate::Result<()> {
 
 impl Service for FileNode {
     type Control = Files;
+    type Policy = runtime::Browser;
     async fn serve(self, io: Transport, ctx: Context<Files>) {
-        let mut web = Exchange::new(io, ctx.origin.clone());
+        let mut web = Exchange::new(io, ctx.policy.origin.clone());
         let result = exchange(&self, &ctx, &mut web).await;
         let _ = timeout(RPC_TIMEOUT, web.finish(result)).await;
     }
@@ -92,7 +93,7 @@ async fn transfer(
     if operation == Operation::Upload && length != Some(log.grant.max_bytes.get()) {
         return Err(Fault::Denied);
     }
-    let mut task = ctx.books.begin(
+    let mut task = ctx.policy.books.begin(
         &log.grant.budget_ref,
         *log.grant.transfer_id.value().as_uuid(),
     )?;

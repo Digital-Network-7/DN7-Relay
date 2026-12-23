@@ -1,5 +1,5 @@
 #!/bin/sh
-# Simulate GitHub with a disposable file:// mirror of both locked revisions.
+# Simulate GitHub with a disposable file:// mirror of all locked revisions.
 set -eu
 cd "$(dirname "$0")/.."
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
@@ -19,6 +19,7 @@ ref=refs/tags/$tag
 core=$(sed -n 's@^dn7-protocol = { path = "\(\.deps/DN7-Core-[a-f0-9]*\)/crates/dn7-protocol" }$@\1@p' Cargo.toml)
 base=$(sed -n 's/^commit=//p' core.lock)
 transfer=$(sed -n 's/^transfer_commit=//p' core.lock)
+route=$(sed -n 's/^route_commit=//p' core.lock)
 git init --quiet --bare --object-format=sha256 mirror
 git -C mirror fetch --quiet --no-tags "file://$source_dir/$core" "$ref:$ref" refs/remotes/origin/main:refs/heads/main
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$PWD/mirror.insteadOf" GIT_CONFIG_VALUE_0="$repo"
@@ -43,6 +44,8 @@ sh scripts/core.sh check
 [ "$(sh scripts/core.sh path)" = "$(cd "$core" && pwd -P)" ]
 sed 's@\.deps/DN7-Core-@../changed/@g' "$source_dir/Cargo.toml" > Cargo.toml
 reject check 'versioned Core workspace'
+sed '/^exclude/s@DN7-Core-@Other-@' "$source_dir/Cargo.toml" > Cargo.toml
+reject check 'workspace exclusion'
 cp "$source_dir/Cargo.toml" .
 mv core.lock missing
 reject check core.lock
@@ -59,6 +62,8 @@ sed "s/^commit=.*/commit=$tag_object/" "$source_dir/core.lock" >core.lock
 reject check 'locked terminal baseline'
 sed "s/^transfer_commit=.*/transfer_commit=$base/" "$source_dir/core.lock" >core.lock
 reject check 'missing Transfer V1'
+sed "s/^route_commit=.*/route_commit=$transfer/" "$source_dir/core.lock" >core.lock
+reject check 'missing Route V1'
 cp "$source_dir/core.lock" .
 
 printf 'local edits\n' >>"$core/README.md"
@@ -83,7 +88,9 @@ git -C "$core" checkout --quiet --detach "$wrong"
 reject prepare 'HEAD differs'
 [ "$(git -C "$core" rev-parse HEAD)" = "$wrong" ]
 git -C mirror fetch --quiet --no-tags "file://$PWD/$core" HEAD
-git -C "$core" checkout --quiet --detach "$transfer"
+git -C "$core" checkout --quiet --detach "$route"
+sed "s/^route_commit=.*/route_commit=$wrong/" "$source_dir/core.lock" >core.lock
+reject check 'descend from the transfer baseline'
 sed "s/^transfer_commit=.*/transfer_commit=$wrong/" "$source_dir/core.lock" >core.lock
 reject check 'descend from the terminal baseline'
 cp "$source_dir/core.lock" .

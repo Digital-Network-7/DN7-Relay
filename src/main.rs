@@ -5,11 +5,14 @@ async fn command() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let (Some(mode), Some(dir), None) = (args.next(), args.next(), args.next()) else {
         return Err(
-            "usage: dn7-relay --check|--standby|--local|--local-files <configuration-directory>"
+            "usage: dn7-relay --check|--standby|--local|--local-files|--local-routes <configuration-directory>"
                 .into(),
         );
     };
     let dir = PathBuf::from(dir);
+    if mode == "--local-routes" {
+        return dn7_relay::routes::run(&dir).await;
+    }
     if mode == "--local-files" {
         return dn7_relay::files::run(&dir).await;
     }
@@ -35,7 +38,7 @@ async fn command() -> Result<()> {
 async fn main() -> ExitCode {
     if command().await.is_err() {
         eprintln!(
-            "Startup refused. Check settings, TLS identity and mode (--check, --standby, --local or --local-files)."
+            "Startup refused. Check settings, TLS identity and mode (--check, --standby, --local, --local-files or --local-routes)."
         );
         return ExitCode::FAILURE;
     }

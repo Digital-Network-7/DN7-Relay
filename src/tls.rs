@@ -1,5 +1,6 @@
 //! Dedicated trust stores for the browser endpoint and the control plane.
 use crate::Result;
+pub(crate) mod validity;
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
@@ -24,6 +25,14 @@ fn roots(dir: &Path, ca: &str) -> Result<RootCertStore> {
 }
 
 pub fn server(dir: &Path, identity: &str, client_ca: Option<&str>) -> Result<TlsAcceptor> {
+    let verifier = client_ca.map(|name| roots(dir, name)).transpose()?;
+    from_server(certificate(dir, identity)?, key(dir, identity)?, verifier)
+}
+pub(crate) fn from_server(
+    leaf: CertificateDer<'static>,
+    secret: PrivateKeyDer<'static>,
+    client_ca: Option<RootCertStore>,
+) -> Result<TlsAcceptor> {
     let builder = ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -31,26 +40,34 @@ pub fn server(dir: &Path, identity: &str, client_ca: Option<&str>) -> Result<Tls
     let auth = match client_ca {
         Some(ca) => builder.with_client_cert_verifier(
             WebPkiClientVerifier::builder_with_provider(
-                Arc::new(roots(dir, ca)?),
+                Arc::new(ca),
                 Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             )
             .build()?,
         ),
         None => builder.with_no_client_auth(),
     };
-    let mut config =
-        auth.with_single_cert(vec![certificate(dir, identity)?], key(dir, identity)?)?;
+    let mut config = auth.with_single_cert(vec![leaf], secret)?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 pub fn client(dir: &Path, ca: &str, identity: Option<&str>) -> Result<TlsConnector> {
+    let pair = identity
+        .map(|id| -> Result<_> { Ok((certificate(dir, id)?, key(dir, id)?)) })
+        .transpose()?;
+    from_client(roots(dir, ca)?, pair)
+}
+pub(crate) fn from_client(
+    ca: RootCertStore,
+    identity: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
+) -> Result<TlsConnector> {
     let builder = ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()?
-    .with_root_certificates(roots(dir, ca)?);
+    .with_root_certificates(ca);
     let mut config = match identity {
-        Some(id) => builder.with_client_auth_cert(vec![certificate(dir, id)?], key(dir, id)?)?,
+        Some((leaf, secret)) => builder.with_client_auth_cert(vec![leaf], secret)?,
         None => builder.with_no_client_auth(),
     };
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
