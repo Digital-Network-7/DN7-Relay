@@ -1,0 +1,50 @@
+name: Rust CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / ${{ matrix.toolchain }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        toolchain: [pinned, '1.96.0']
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Prepare Core from the locked upstream tag
+        run: sh scripts/core.sh prepare
+      - name: Test the Core lock offline
+        if: matrix.toolchain == 'pinned'
+        run: sh scripts/test-core.sh
+      - name: Select minimum supported Rust
+        if: matrix.toolchain != 'pinned'
+        run: |
+          rustup toolchain install ${{ matrix.toolchain }} --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=${{ matrix.toolchain }}" >> "$GITHUB_ENV"
+      - name: Show toolchain and fetch locked dependencies
+        run: |
+          rustc -Vv
+          cargo fetch --locked
+      - name: Check formatting
+        if: matrix.toolchain == 'pinned'
+        run: cargo fmt --all -- --check
+      - name: Verify Core before building
+        run: sh scripts/core.sh check
+      - run: cargo check --workspace --all-targets --frozen
+      - name: Lint
+        if: matrix.toolchain == 'pinned'
+        run: cargo clippy --workspace --all-targets --frozen -- -D warnings
+      - run: cargo test --workspace --frozen
+      - run: cargo doc --workspace --no-deps --frozen

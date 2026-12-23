@@ -1,0 +1,84 @@
+#!/bin/sh
+# Simulate GitHub with a disposable file:// mirror, including a shallow source.
+set -eu
+cd "$(dirname "$0")/.."
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+export GIT_ALLOW_PROTOCOL=file GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+sh scripts/core.sh check
+source_dir=$PWD
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/scripts"
+cp scripts/core.sh "$work/scripts/"
+cp core.lock "$work/"
+cd "$work"
+
+repo=$(sed -n 's/^repository=//p' core.lock)
+tag=$(sed -n 's/^tag=//p' core.lock)
+ref=refs/tags/$tag
+core=.deps/DN7-Core
+git init --quiet --bare --object-format=sha256 mirror
+git -C mirror fetch --quiet --depth=1 --no-tags "file://$source_dir/$core" "$ref:$ref"
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$PWD/mirror.insteadOf" GIT_CONFIG_VALUE_0="$repo"
+
+reject() {
+    if sh scripts/core.sh "$1" >output 2>&1 || ! grep -Fq "$2" output; then
+        cat output >&2
+        echo "expected $1 to reject $2" >&2
+        exit 1
+    fi
+}
+
+reject check 'missing Core checkout'
+mkdir -p "$core"
+touch "$core/keep"
+reject prepare 'missing Core checkout'
+[ -f "$core/keep" ] && [ ! -e "$core/.git" ] || exit 1
+mv "$core" untouched
+sh scripts/core.sh prepare
+sh scripts/core.sh prepare
+sh scripts/core.sh check
+mv core.lock missing
+reject check core.lock
+for change in 's/protocol=V1/protocol=V2/' 's/DN7-Core.git/other.git/' 's/tag=.*/tag=main/' 's/commit=.*/commit=deadbeef/'; do
+    sed "$change" "$source_dir/core.lock" >core.lock
+    reject check core.lock
+done
+cp "$source_dir/core.lock" .
+echo 'protocol=$(touch executed)' >>core.lock
+reject prepare core.lock
+[ ! -e executed ]
+tag_object=$(git -C "$core" rev-parse "$ref")
+sed "s/commit=.*/commit=$tag_object/" "$source_dir/core.lock" >core.lock
+reject check 'locked commit'
+cp "$source_dir/core.lock" .
+
+printf 'local edits\n' >>"$core/README.md"
+reject check 'dirty Core'
+reject prepare 'dirty Core'
+grep -q 'local edits' "$core/README.md"
+git -C "$core" add README.md
+reject check 'dirty Core'
+git -C "$core" restore --source=HEAD --staged --worktree README.md
+git -C "$core" update-index --assume-unchanged README.md
+reject check 'hidden'
+git -C "$core" update-index --no-assume-unchanged README.md
+touch "$core/extra"
+reject check 'dirty Core'
+mv "$core/extra" "$core/.env"
+reject check 'dirty Core'
+mv "$core/.env" saved
+
+# A new commit with identical bytes must still fail. Only write test objects.
+wrong=$(git -C "$core" -c user.name=test -c user.email=test@example.invalid commit-tree 'HEAD^{tree}' -m fixture)
+git -C "$core" checkout --quiet --detach "$wrong"
+reject prepare 'HEAD differs'
+[ "$(git -C "$core" rev-parse HEAD)" = "$wrong" ]
+git -C mirror fetch --quiet --no-tags "file://$PWD/$core" HEAD
+git -C "$core" checkout --quiet --detach "$ref"
+git -C mirror -c user.name=test -c user.email=test@example.invalid tag -fa "$tag" -m moved FETCH_HEAD >/dev/null
+reject prepare 'remote'
+sh scripts/core.sh check
+git -C "$core" tag -d "$tag" >/dev/null
+reject check 'missing annotated tag'
+echo 'Core lock tests passed'

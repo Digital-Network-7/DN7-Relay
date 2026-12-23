@@ -1,0 +1,167 @@
+//! Exercise the local lab using the same HTTPS and WSS endpoints as a client.
+use std::{
+    env, fs,
+    net::{Ipv4Addr, SocketAddr},
+    path::Path,
+    process::ExitCode,
+    time::Duration,
+};
+
+use dn7_protocol::{
+    types::{RequestId, TerminalSize},
+    v1::{
+        Correlated, MAX_JSON_BYTES, OUTPUT_WINDOW_BYTES, Reason,
+        http::decode_issued,
+        terminal::{self, Attach, ClientMessage, RelayMessage},
+    },
+};
+use dn7_relay::{Result, config::Settings, tls, ws};
+use futures_util::{SinkExt, StreamExt};
+use http::{HeaderValue, Request, StatusCode, header, request::Builder};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{body::Bytes, client::conn::http1};
+use hyper_util::rt::TokioIo;
+use tokio::{net::TcpStream, time::timeout};
+use tokio_rustls::{TlsConnector, client::TlsStream};
+use tokio_tungstenite::tungstenite::Message;
+use uuid::Uuid;
+
+const CREATE: &[u8] =
+    include_bytes!("../../../../.deps/DN7-Core/contracts/v1/fixtures/valid/request/create.json");
+
+async fn dial(tls: &TlsConnector, addr: SocketAddr) -> Result<TlsStream<TcpStream>> {
+    let tcp = TcpStream::connect(addr).await?;
+    Ok(tls.connect(Ipv4Addr::LOCALHOST.into(), tcp).await?)
+}
+
+async fn api(
+    tls: &TlsConnector,
+    addr: SocketAddr,
+    auth: &HeaderValue,
+    request: Builder,
+    body: &'static [u8],
+    expected: StatusCode,
+) -> Result<Bytes> {
+    let request = request
+        .header(header::HOST, addr.to_string())
+        .header(header::AUTHORIZATION, auth)
+        .header(header::CONNECTION, "close")
+        .body(Full::new(Bytes::from_static(body)))?;
+    let (mut sender, connection) = http1::Builder::new()
+        .max_buf_size(MAX_JSON_BYTES)
+        .handshake(TokioIo::new(dial(tls, addr).await?))
+        .await?;
+    // Drive HTTP/1 locally so the overall deadline also cancels transport work.
+    let exchange = async move {
+        let response = sender.send_request(request).await?;
+        if response.status() != expected {
+            return Err("unexpected API status".into());
+        }
+        let raw = Limited::new(response.into_body(), MAX_JSON_BYTES)
+            .collect()
+            .await?;
+        Ok(raw.to_bytes())
+    };
+    let (body, transport) = tokio::join!(exchange, connection);
+    transport?;
+    body
+}
+
+async fn event(socket: &mut ws::Socket<TlsStream<TcpStream>>) -> Result<RelayMessage> {
+    loop {
+        match socket.next().await {
+            Some(Ok(Message::Text(raw))) => return Ok(terminal::decode_relay(raw.as_bytes())?),
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            _ => return Err("expected terminal event".into()),
+        }
+    }
+}
+
+async fn run(dir: &Path) -> Result<()> {
+    let cfg = Settings::read(dir)?;
+    let addr: SocketAddr = fs::read_to_string(dir.join("api.addr"))?.parse()?;
+    let endpoints = [cfg.terminal, cfg.admin, cfg.control];
+    if addr.port() == 0
+        || endpoints.contains(&addr)
+        || endpoints
+            .into_iter()
+            .chain([addr])
+            .any(|a| a.ip() != Ipv4Addr::LOCALHOST)
+        || cfg.web_origin != format!("https://{addr}")
+    {
+        return Err("invalid lab endpoints".into());
+    }
+    let tls = tls::client(dir, "web-ca", None)?;
+    let token = fs::read_to_string(dir.join("api.token"))?;
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid lab token".into());
+    }
+    let mut auth = HeaderValue::from_str(&format!("Bearer {token}"))?;
+    auth.set_sensitive(true);
+    let post = Request::post("/api/v1/sessions")
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .header(header::CONTENT_TYPE, "application/json");
+    let issued = decode_issued(&api(&tls, addr, &auth, post, CREATE, StatusCode::CREATED).await?)?;
+
+    // The issuer cannot override the deployment's terminal destination.
+    if !cfg.permits(&issued.relay_url)
+        || issued.expires_at.unix_millis() <= chrono::Utc::now().timestamp_millis()
+    {
+        return Err("unapproved or expired assignment".into());
+    }
+    let io = dial(&tls, cfg.terminal).await?;
+    let mut socket = ws::connect(io, &issued.relay_url, Some(&cfg.web_origin)).await?;
+    let request_id = RequestId::try_from(Uuid::new_v4())?;
+    let session_id = issued.session_id;
+    let attach = ClientMessage::Attach(Correlated {
+        request_id,
+        payload: Attach {
+            session_id,
+            ticket: issued.ticket,
+        },
+    });
+    let text = String::from_utf8(terminal::encode_client(&attach)?)?;
+    drop(attach);
+    socket.send(Message::text(text)).await?;
+    let RelayMessage::Ready(ready) = event(&mut socket).await? else {
+        return Err("expected ready".into());
+    };
+    if ready.request_id != request_id
+        || ready.payload.session_id != session_id
+        || ready.payload.terminal != TerminalSize::try_new(137, 43)?
+        || ready.payload.output_window_bytes.get() != OUTPUT_WINDOW_BYTES
+    {
+        return Err("incorrect ready response".into());
+    }
+
+    let delete = Request::delete(format!("/api/v1/sessions/{session_id}"));
+    api(&tls, addr, &auth, delete, b"", StatusCode::NO_CONTENT).await?;
+    match event(&mut socket).await? {
+        RelayMessage::Closed(terminal::Closed {
+            reason: Reason::Revoked,
+            exit_code: None,
+        }) => Ok(()),
+        _ => Err("expected revocation".into()),
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let mut args = env::args_os().skip(1);
+    let (Some(dir), None) = (args.next(), args.next()) else {
+        eprintln!("usage: lab-smoke <directory>");
+        return ExitCode::FAILURE;
+    };
+    match timeout(Duration::from_secs(30), run(Path::new(&dir))).await {
+        Ok(Ok(())) => {
+            println!("session.ready 137x43 window={OUTPUT_WINDOW_BYTES}");
+            println!("session.closed revoked");
+            ExitCode::SUCCESS
+        }
+        _ => {
+            // Underlying errors may include HTTP or WebSocket payloads.
+            eprintln!("Lab smoke test failed. Check lab settings and service readiness.");
+            ExitCode::FAILURE
+        }
+    }
+}

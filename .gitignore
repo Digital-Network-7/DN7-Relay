@@ -10,3 +10,32 @@ Thumbs.db
 .env.*
 !.env.example
 !.env.*.example
+
+# Verified Core checkout and Rust build artifacts
+/.deps/
+/target/
+
+# Local Relay settings, lab credentials and TLS material
+/.local/
+/config.local.*
+/relay.local.*
+*.local.toml
+*.local.json
+*.local.yaml
+*.local.yml
+*.crt
+*.cer
+*.csr
+*.der
+*.pem
+*.key
+*.p12
+*.pfx
+*.pub
+id_ed25519
+id_rsa
+node.json
+api.token
+api.addr
+instance.id
+instance.claimed

@@ -6,19 +6,51 @@
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-The data plane for DN7. Each relay is a replaceable node that will connect clients to their servers and keep active session state in memory.
+DN7 Relay is the data plane for DN7. In **M2.1–M2.2**, you can test how a terminal session is authorized and revoked on one machine.
 
-> We are planning the first release. No runnable build is available yet.
+The [local lab](tools/lab/README.md) runs a test authority, a relay and a client as separate processes. It uses HTTPS, WebSockets over TLS and a mutually authenticated control channel. The target counts simulated connection and PTY requests. It never dials a host or starts a shell. Real SSH is planned for M2.3.
 
-## Planned features
+## Build and test
 
-- Register with DN7 Server and report availability, load, and transfer usage.
-- Validate session grants and relay SSH terminal data, SFTP transfers, and live metrics.
-- Apply account bandwidth limits and traffic priorities while keeping interactive sessions responsive.
+On macOS or Linux, install [rustup](https://rustup.rs/), a C toolchain and Git with SHA-256 repository support. [rust-toolchain.toml](rust-toolchain.toml) selects Rust 1.100.1. The minimum supported version is 1.96.0.
 
-## Replacing a relay
+Run these commands from the repository root with network access on first setup.
 
-A draining node stops accepting new sessions while existing ones finish. A sudden failure can interrupt an active connection. The client can request a new relay because saved hosts and credentials remain with DN7 Server.
+```sh
+sh scripts/core.sh prepare
+cargo fetch --locked
+```
+
+[core.lock](core.lock) pins [DN7 Core v0.1.0-rc.1](https://github.com/Digital-Network-7/DN7-Core/tree/v0.1.0-rc.1) and protocol V1. `prepare` compares the commit behind the remote annotated tag with the full SHA-256 ID. It creates `.deps/DN7-Core` only if absent. Cargo uses a local path, so [Cargo.lock](Cargo.lock) alone cannot verify the Core revision.
+
+With the toolchain and dependencies cached, these checks run offline. The process tests need permission to open local loopback sockets.
+
+```sh
+sh scripts/core.sh check
+cargo check --workspace --all-targets --frozen
+cargo test --workspace --frozen
+```
+
+[Cargo builds](build.rs) also run the offline check when the lock, script or Core tree changes. `check` rejects a missing checkout, mismatched tag or HEAD, and local changes including untracked and ignored files. It preserves existing files. Run `sh scripts/test-core.sh` to exercise these failures against a temporary local mirror. [CI](.github/workflows/ci.yml) covers both operating systems and toolchains.
+
+## Run the authorization test
+
+```sh
+cargo test --frozen -p dn7-relay-lab --test processes
+```
+
+The [process test](tools/lab/tests/processes.rs) picks loopback ports, creates disposable credentials and verifies that a 137 × 43 session reaches `ready` and closes on revocation. See the [lab guide](tools/lab/README.md) to run the three programs yourself.
+
+## Production binary
+
+Build only the production package with `cargo build --frozen --release -p dn7-relay --bin dn7-relay`. The binary has two modes. Both refuse startup if the [node settings](src/config.rs) or required [TLS material](src/tls.rs) are missing or invalid.
+
+| Command | Behavior |
+| --- | --- |
+| `dn7-relay --check <dir>` | Load settings and identities, then exit without opening listeners. |
+| `dn7-relay --standby <dir>` | Serve HTTP probes on the configured loopback admin address. `/livez` returns 200, `/readyz` stays at 503 and `/metrics` exposes control connectivity and occupied slots. |
+
+The directory must contain `node.json`, `terminal.der`, `terminal.key`, `instance.der`, `instance.key` and `control-ca.der`. Certificates use DER and private keys use PKCS#8 DER. Neither mode accepts sessions. Keep the test programs and credentials out of production deployments.
 
 ## Related projects
 

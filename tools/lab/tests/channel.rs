@@ -1,0 +1,362 @@
+//! Real loopback TLS, authenticated control and browser WebSockets. The
+//! authorization fixture owns fake endpoints and never dials an SSH host.
+use dn7_protocol::{
+    ErrorCode,
+    types::{RequestId, TerminalSize},
+    v1::{
+        Correlated, Reason, http,
+        session::SessionState,
+        terminal::{self, Attach, ClientMessage as Client, RelayMessage as Reply},
+    },
+};
+use dn7_relay::{config::Settings, runtime, tls, ws};
+use dn7_relay_lab::{
+    authority::{Fault, Lab},
+    issuer::Issuer,
+    setup,
+    sim::Simulated,
+};
+use futures_util::{SinkExt, StreamExt};
+use std::{
+    net::TcpListener,
+    path::PathBuf,
+    sync::{Arc, Mutex, atomic::Ordering},
+    time::{Duration, Instant},
+};
+use tokio::{
+    net::TcpStream,
+    task::JoinSet,
+    time::{sleep, timeout},
+};
+use tokio_rustls::client::TlsStream;
+use tokio_tungstenite::tungstenite::Message;
+use uuid::Uuid;
+type Socket = ws::Socket<TlsStream<TcpStream>>;
+const CREATE: &[u8] =
+    include_bytes!("../../../.deps/DN7-Core/contracts/v1/fixtures/valid/request/create.json");
+
+struct Rig {
+    dir: PathBuf,
+    cfg: Settings,
+    issuer: Arc<Mutex<Issuer>>,
+    tasks: JoinSet<dn7_relay::Result<()>>,
+    target: Simulated,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.tasks.abort_all();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Rig {
+    async fn start(fault: Fault, ttl: Duration) -> Self {
+        let dir = std::env::temp_dir().join(format!("dn7-rig-{}", Uuid::new_v4()));
+        let sockets: [TcpListener; 4] =
+            std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+        setup::init(
+            &dir,
+            sockets.each_ref().map(|s| s.local_addr().unwrap().port()),
+        )
+        .unwrap();
+        let cfg = Settings::read(&dir).unwrap();
+        let lab = Lab::load(&dir, ttl, fault).unwrap();
+        let mut rig = Self {
+            dir,
+            cfg,
+            issuer: lab.issuer.clone(),
+            tasks: JoinSet::new(),
+            target: Simulated::default(),
+        };
+        drop(sockets);
+        rig.tasks.spawn(lab.run());
+        rig.tasks.spawn(runtime::run(
+            rig.cfg.clone(),
+            tls::Identity::load(&rig.dir).unwrap(),
+            rig.target.clone(),
+        ));
+        rig.wait_epoch(0).await;
+        rig
+    }
+    async fn wait_epoch(&self, old: u64) {
+        timeout(Duration::from_secs(6), async {
+            while self.issuer.lock().unwrap().current_epoch().unwrap_or(0) <= old {
+                sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    fn counts(&self) -> (usize, usize, usize) {
+        let c = &self.target.0;
+        (
+            c.connections.load(Ordering::Relaxed),
+            c.ptys.load(Ordering::Relaxed),
+            c.released.load(Ordering::Relaxed),
+        )
+    }
+    fn ticket(&self, op: &str) -> Vec<u8> {
+        let issued = self
+            .issuer
+            .lock()
+            .unwrap()
+            .issue(op, http::decode_request(CREATE).unwrap(), Instant::now())
+            .unwrap();
+        assert!(self.cfg.permits(&issued.relay_url));
+        http::encode_issued(&issued).unwrap()
+    }
+    fn state(&self, op: &str) -> SessionState {
+        self.issuer
+            .lock()
+            .unwrap()
+            .status(op, &http::decode_request(CREATE).unwrap(), Instant::now())
+            .unwrap()
+            .1
+    }
+    async fn open(&self, wire: &[u8]) -> (Socket, RequestId) {
+        let issued = http::decode_issued(wire).unwrap();
+        let addr = self.cfg.terminal;
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let connection = tls::client(&self.dir, "web-ca", None)
+            .unwrap()
+            .connect(addr.ip().into(), stream)
+            .await
+            .unwrap();
+        let mut socket = ws::connect(connection, &issued.relay_url, Some(&self.cfg.web_origin))
+            .await
+            .unwrap();
+        let id = RequestId::try_from(Uuid::new_v4()).unwrap();
+        let msg = Client::Attach(Correlated {
+            request_id: id,
+            payload: Attach {
+                session_id: issued.session_id,
+                ticket: issued.ticket,
+            },
+        });
+        let bytes = terminal::encode_client(&msg).unwrap();
+        socket
+            .send(Message::text(String::from_utf8(bytes).unwrap()))
+            .await
+            .unwrap();
+        (socket, id)
+    }
+}
+
+async fn event(socket: &mut Socket) -> Reply {
+    let value = timeout(Duration::from_secs(8), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Message::Text(body) = value else {
+        panic!("unexpected payload")
+    };
+    terminal::decode_relay(body.as_bytes()).unwrap()
+}
+async fn close(socket: &mut Socket) {
+    let message = Client::Close(terminal::Close {
+        reason: Reason::User,
+    });
+    let body = String::from_utf8(terminal::encode_client(&message).unwrap()).unwrap();
+    socket.send(Message::text(body)).await.unwrap();
+    assert!(matches!(
+        event(socket).await,
+        Reply::Closed(terminal::Closed {
+            reason: Reason::User,
+            ..
+        })
+    ));
+    let closed = timeout(Duration::from_secs(1), socket.next())
+        .await
+        .unwrap();
+    assert!(
+        matches!(closed, Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == 1000)
+    );
+}
+
+#[tokio::test]
+async fn concurrent_redemption_and_unrelated_session_share_one_channel() {
+    let rig = Rig::start(Fault::None, Duration::from_secs(60)).await;
+    let (mut active, _) = rig.open(&rig.ticket("active")).await;
+    assert!(matches!(event(&mut active).await, Reply::Ready(_)));
+    let epoch = rig.issuer.lock().unwrap().current_epoch();
+    let wire = rig.ticket("concurrent");
+    let ((mut a, id_a), (mut b, id_b)) = tokio::join!(rig.open(&wire), rig.open(&wire));
+    let (first, second) = tokio::join!(event(&mut a), event(&mut b));
+    let mut successes = 0;
+    for (id, msg, mut socket) in [(id_a, first, a), (id_b, second, b)] {
+        match msg {
+            Reply::Ready(r) => {
+                assert_eq!(r.request_id, id);
+                successes += 1;
+                close(&mut socket).await
+            }
+            Reply::Error(e) => {
+                assert_eq!(e.request_id, Some(id));
+                assert_eq!(e.payload.code(), ErrorCode::AuthInvalidGrant);
+                assert!(e.payload.fatal())
+            }
+            _ => panic!("unexpected reply"),
+        }
+    }
+    assert_eq!(successes, 1);
+    assert_eq!(rig.issuer.lock().unwrap().current_epoch(), epoch);
+    close(&mut active).await;
+    assert_eq!(rig.counts(), (2, 2, 2));
+}
+
+async fn failed_setup(fault: Fault, calls: usize) {
+    let rig = Rig::start(fault, Duration::from_secs(60)).await;
+    let (mut client, id) = rig.open(&rig.ticket("drop")).await;
+    assert!(matches!(event(&mut client).await, Reply::Error(e) if e.request_id == Some(id)));
+    timeout(Duration::from_secs(1), async {
+        while rig.state("drop") != SessionState::Failed {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(rig.counts(), (calls, calls, calls));
+}
+#[tokio::test]
+async fn lost_connecting_ack_never_touches_target() {
+    failed_setup(Fault::LoseConnecting, 0).await
+}
+#[tokio::test]
+async fn cancellation_at_issuer_wins_before_connecting() {
+    failed_setup(Fault::CancelBeforeConnecting, 0).await
+}
+#[tokio::test]
+async fn lost_ready_ack_never_exposes_terminal_or_reopens_pty() {
+    failed_setup(Fault::LoseReady, 1).await
+}
+#[tokio::test]
+async fn ready_lost_before_commit_also_releases_exactly_one_pty() {
+    failed_setup(Fault::LoseReadyBeforeCommit, 1).await
+}
+
+#[tokio::test]
+async fn user_close_preempts_a_missing_connecting_confirmation() {
+    let rig = Rig::start(Fault::LoseConnecting, Duration::from_secs(60)).await;
+    let (mut client, _) = rig.open(&rig.ticket("early-close")).await;
+    timeout(Duration::from_secs(2), async {
+        while rig.state("early-close") != SessionState::Connecting {
+            sleep(Duration::from_millis(5)).await;
+        }
+        close(&mut client).await;
+        while rig.state("early-close") != SessionState::Failed {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(rig.counts(), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn mismatched_ready_ack_releases_target_once() {
+    failed_setup(Fault::WrongReady, 1).await
+}
+
+#[tokio::test]
+async fn fatal_control_error_ends_previous_generation() {
+    fatal_error(Fault::Fatal).await;
+}
+
+#[tokio::test]
+async fn fatal_unassociated_error_ends_previous_generation() {
+    fatal_error(Fault::FatalWithoutId).await;
+}
+
+async fn fatal_error(fault: Fault) {
+    let rig = Rig::start(fault, Duration::from_secs(60)).await;
+    // Neither an unfinished TLS client nor an upgraded browser that has
+    // not attached can continue using an obsolete control generation.
+    use tokio::io::AsyncReadExt;
+    let addr = rig.cfg.terminal;
+    let mut pre_tls = TcpStream::connect(addr).await.unwrap();
+    let socket = TcpStream::connect(addr).await.unwrap();
+    let io = tls::client(&rig.dir, "web-ca", None)
+        .unwrap()
+        .connect(addr.ip().into(), socket)
+        .await
+        .unwrap();
+    let url = format!("wss://{addr}{}", ws::TERMINAL_PATH);
+    let mut pre_attach = ws::connect(io, &url, Some(&rig.cfg.web_origin))
+        .await
+        .unwrap();
+    let wire = rig.ticket("fatal");
+    let (mut active, _) = rig.open(&wire).await;
+    assert!(matches!(event(&mut active).await, Reply::Ready(_)));
+    let epoch = rig.issuer.lock().unwrap().current_epoch().unwrap();
+    let (mut other, _) = rig.open(&wire).await;
+    assert!(matches!(event(&mut other).await, Reply::Error(_)));
+    assert!(matches!(
+        event(&mut active).await,
+        Reply::Error(_) | Reply::Closed(_)
+    ));
+    timeout(Duration::from_secs(2), async {
+        let mut byte = [0u8];
+        assert!(!matches!(pre_tls.read(&mut byte).await, Ok(1)));
+        assert!(!matches!(
+            pre_attach.next().await,
+            Some(Ok(Message::Text(_)))
+        ));
+    })
+    .await
+    .unwrap();
+    rig.wait_epoch(epoch).await;
+    assert_eq!(rig.counts(), (1, 1, 1));
+    let (mut next, _) = rig.open(&rig.ticket("fresh")).await;
+    assert!(matches!(event(&mut next).await, Reply::Ready(_)));
+    close(&mut next).await;
+}
+
+#[tokio::test]
+async fn periodic_renewal_survives_original_expiry() {
+    let rig = Rig::start(Fault::None, Duration::from_millis(1200)).await;
+    let (mut client, _) = rig.open(&rig.ticket("renew")).await;
+    assert!(matches!(event(&mut client).await, Reply::Ready(_)));
+    sleep(Duration::from_millis(1700)).await;
+    assert_eq!(rig.state("renew"), SessionState::Ready);
+    close(&mut client).await;
+}
+
+#[tokio::test]
+async fn resize_stream_does_not_starve_renewal() {
+    let rig = Rig::start(Fault::None, Duration::from_millis(1200)).await;
+    let (mut client, _) = rig.open(&rig.ticket("busy")).await;
+    assert!(matches!(event(&mut client).await, Reply::Ready(_)));
+    let size = TerminalSize::try_new(91, 27).unwrap();
+    let body = String::from_utf8(terminal::encode_client(&Client::Resize(size)).unwrap()).unwrap();
+    let until = Instant::now() + Duration::from_millis(1600);
+    while Instant::now() < until {
+        for _ in 0..64 {
+            client.feed(Message::text(body.clone())).await.unwrap();
+        }
+        client.flush().await.unwrap();
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(rig.state("busy"), SessionState::Ready);
+    close(&mut client).await;
+}
+
+#[tokio::test]
+async fn renewal_with_lost_reply_cannot_extend_the_local_lease() {
+    let rig = Rig::start(Fault::LoseRenewal, Duration::from_millis(1200)).await;
+    let (mut client, _) = rig.open(&rig.ticket("expired")).await;
+    assert!(matches!(event(&mut client).await, Reply::Ready(_)));
+    timeout(Duration::from_secs(3), async {
+        assert!(matches!(
+            event(&mut client).await,
+            Reply::Closed(terminal::Closed {
+                reason: Reason::Timeout,
+                ..
+            })
+        ));
+    })
+    .await
+    .unwrap();
+    assert_eq!(rig.counts(), (1, 1, 1));
+}

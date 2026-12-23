@@ -1,0 +1,64 @@
+# DN7 Relay 本地联调
+
+[English](README.md) · **简体中文** · [构建说明](../../README.zh-CN.md#构建与测试)
+
+测试包在 `127.0.0.1` 上验证 Core V1 授权流程。[模拟目标](src/sim.rs) 只记录操作次数，无需 SSH 服务器或浏览器。
+
+## 运行一次
+
+准备好 Core 和 Cargo 依赖并安装 `curl` 后，在**仓库根目录**执行下方整段命令。脚本等待中继就绪后运行客户端，结束时停止两个服务并清理私有目录。
+
+```sh
+sh <<'LAB'
+set -eu
+umask 077
+sh scripts/core.sh check
+cargo build --frozen -p dn7-relay-lab --bins --target-dir target
+
+work=$(mktemp -d)
+dir="$work/node"
+relay=
+authority=
+cleanup() {
+    for pid in "$relay" "$authority"; do
+        [ -n "$pid" ] || continue
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+target/debug/lab-init "$dir"
+target/debug/lab-authority "$dir" &
+authority=$!
+target/debug/lab-relay "$dir" &
+relay=$!
+curl -q --noproxy '*' --fail --silent --max-time 2 \
+    --retry-connrefused --retry 10 --retry-delay 1 \
+    --output /dev/null http://127.0.0.1:19090/readyz
+target/debug/lab-smoke "$dir"
+LAB
+```
+
+客户端验证成功后输出两行。
+
+```text
+session.ready 137x43 window=262144
+session.closed revoked
+```
+
+`lab-init` 创建权限为 `0700` 的**新目录**，文件权限为 `0600`。它用独立的 Web 和控制面信任根签发 24 小时有效的证书，丢弃两把 CA 私钥，并写入随机 API 令牌。三个进程的唯一参数都是这份目录。请妥善保管目录，避免打印令牌、会话票据或密钥，也不要将测试根证书安装到系统信任库。
+
+## 联调流程
+
+| 进程 | 职责与默认端点 |
+| --- | --- |
+| `lab-authority` | 在 19443 提供 HTTPS API，在 18443 的 `/relay/v1/control` 接受双向 TLS 认证的 WSS 控制连接。 |
+| `lab-relay` | 主动连接授权服务，在 17443 的 `/ws/v1/terminal` 接受 WSS 连接，并在 19090 提供 HTTP 探针。终端请求的 Origin 必须与 `https://127.0.0.1:19443` 完全匹配。 |
+| `lab-smoke` | 申请票据，通过 WSS 附接会话，核对终端尺寸和 262144 字节的输出窗口，撤销授权并检查关闭原因。 |
+
+[测试客户端](src/bin/lab-smoke.rs) 将 [Core 示例请求](https://github.com/Digital-Network-7/DN7-Core/blob/v0.1.0-rc.1/contracts/v1/fixtures/valid/request/create.json) 发到 `POST /api/v1/sessions`，通过 `DELETE /api/v1/sessions/{id}` 撤销授权。[测试 API](src/api.rs) 要求 Bearer 认证。创建响应丢失时，可用原始请求体和 `Idempotency-Key` 调用 `POST /api/v1/sessions/status` 查询状态。替换尚未兑换的票据时，向 `POST /api/v1/sessions/replace` 发送相同的请求，并附上当前的 `X-Ticket-Generation`。
+
+如果中继未就绪，请检查四个端口是否可用。中继的启动身份只能使用一次，即使进程崩溃也不能复用。重新执行整段命令即可生成新凭据。需要自动选择端口时，可运行 `cargo test --frozen -p dn7-relay-lab --test processes`。

@@ -1,0 +1,380 @@
+//! One authenticated transport owns all its waiters. A reconnect gets a new
+//! mailbox and revocation stream. No request can migrate to another generation.
+use crate::{Result, ws};
+use dn7_protocol::{
+    ErrorCode,
+    types::RequestId,
+    v1::control::{self, RelayMessage as Up, Revoked, ServerMessage as Down},
+};
+use futures_util::{SinkExt, StreamExt};
+use std::{collections::HashMap, net::SocketAddr, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    sync::{broadcast, mpsc, oneshot, watch},
+    time::{Instant, timeout},
+};
+use tokio_rustls::TlsConnector;
+use tokio_tungstenite::tungstenite::Message;
+
+type Reply = oneshot::Sender<Down>;
+struct Request {
+    deadline: Instant,
+    id: RequestId,
+    data: Vec<u8>,
+    reply: Reply,
+}
+
+#[derive(Clone)]
+pub(crate) struct Channel {
+    tx: mpsc::Sender<Request>,
+    events: broadcast::Sender<Revoked>,
+}
+
+const LIMIT: usize = 256;
+pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+impl Channel {
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Revoked> {
+        self.events.subscribe()
+    }
+    pub(crate) async fn closed(&self) {
+        self.tx.closed().await
+    }
+    pub(crate) fn alive(&self) -> bool {
+        !self.tx.is_closed()
+    }
+    pub(crate) async fn request(&self, msg: Up) -> std::result::Result<Down, ErrorCode> {
+        let id = match &msg {
+            Up::Redeem(v) => v.request_id,
+            Up::Progress(v) => v.request_id,
+            Up::Renew(v) => v.request_id,
+        };
+        let deadline = Instant::now() + RPC_TIMEOUT;
+        let (reply, rx) = oneshot::channel();
+        let data = control::encode_relay(&msg).map_err(|_| ErrorCode::ProtocolInvalidState)?;
+        self.tx
+            .try_send(Request {
+                deadline,
+                id,
+                data,
+                reply,
+            })
+            .map_err(|_| ErrorCode::RelayUnavailable)?;
+        let response = tokio::time::timeout_at(deadline, rx)
+            .await
+            .map_err(|_| ErrorCode::RelayUnavailable)?
+            .map_err(|_| ErrorCode::RelayUnavailable)?;
+        // The response and timer can become ready in the same poll.
+        if Instant::now() >= deadline || !self.alive() {
+            return Err(ErrorCode::RelayUnavailable);
+        }
+        match response {
+            Down::Error(e) => Err(match e.payload.code() {
+                ErrorCode::Unknown => ErrorCode::RelayUnavailable,
+                code => code,
+            }),
+            other => Ok(other),
+        }
+    }
+}
+
+type Waiters = HashMap<RequestId, Reply>;
+fn dispatch(
+    message: Down,
+    pending: &mut Waiters,
+    events: &broadcast::Sender<Revoked>,
+) -> Result<()> {
+    let id = match &message {
+        Down::Error(e) if e.payload.fatal() => return Err("fatal control failure".into()),
+        Down::Error(e) => e.request_id,
+        Down::Accepted(v) => Some(v.request_id),
+        Down::Progressed(v) => Some(v.request_id),
+        Down::Renewed(v) => Some(v.request_id),
+        Down::Revoked(event) => {
+            let _ = events.send(*event);
+            return Ok(());
+        }
+    };
+    if let Some(reply) = id.and_then(|id| pending.remove(&id)) {
+        let _ = reply.send(message);
+    }
+    Ok(())
+}
+
+async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
+    sock: ws::Socket<S>,
+    links: &watch::Sender<Option<Channel>>,
+) -> Result<()> {
+    let (tx, mut rx) = mpsc::channel(LIMIT);
+    let (events, _) = broadcast::channel(LIMIT);
+    links.send_replace(Some(Channel {
+        tx,
+        events: events.clone(),
+    }));
+    // Both halves are owned by this generation. A stalled send must not
+    // delay receipt of a revocation or a fatal error. Drop both together.
+    let (mut sink, mut stream) = sock.split();
+    let pending = std::sync::Mutex::new(Waiters::new());
+    let flush = tokio::sync::Notify::new();
+    let read = async {
+        loop {
+            let frame = timeout(Duration::from_secs(30), stream.next()).await?;
+            match frame {
+                Some(Ok(Message::Text(body))) => {
+                    let message = control::decode_server(body.as_bytes())?;
+                    let mut table = pending.lock().map_err(|_| "lost control waiters")?;
+                    dispatch(message, &mut table, &events)?;
+                }
+                Some(Ok(Message::Ping(_))) => flush.notify_one(),
+                Some(Ok(Message::Pong(_))) => {}
+                _ => return Err("control channel ended".into()),
+            }
+        }
+    };
+    let write = async {
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let outbound = tokio::select! {
+                request = rx.recv() => {
+                    let r = request.ok_or("connection owner ended")?;
+                    if r.reply.is_closed() || Instant::now() >= r.deadline {
+                        continue;
+                    }
+                    let mut table = pending.lock().map_err(|_| "lost control waiters")?;
+                    table.retain(|_, v| !v.is_closed());
+                    if table.len() >= LIMIT || table.insert(r.id, r.reply).is_some() {
+                        return Err("control capacity or correlation violation".into());
+                    }
+                    Message::Text(String::from_utf8(r.data)?.into())
+                }
+                _ = flush.notified() => {
+                    timeout(RPC_TIMEOUT, sink.flush()).await??;
+                    continue;
+                }
+                _ = heartbeat.tick() => Message::Ping(Default::default()),
+            };
+            timeout(RPC_TIMEOUT, sink.send(outbound)).await??;
+        }
+    };
+    tokio::select! {
+        result = read => result,
+        result = write => result,
+    }
+}
+
+pub(crate) async fn supervise(
+    addr: SocketAddr,
+    tls: TlsConnector,
+    links: watch::Sender<Option<Channel>>,
+) {
+    let mut retry = Duration::from_millis(250);
+    loop {
+        let open = async {
+            let stream = TcpStream::connect(addr).await?;
+            let stream = tls.connect(addr.ip().into(), stream).await?;
+            let url = format!("wss://{addr}{}", ws::CONTROL_PATH);
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                ws::connect(stream, &url, None).await?,
+            )
+        };
+        if let Ok(Ok(socket)) = timeout(RPC_TIMEOUT, open).await {
+            let connected = Instant::now();
+            let _ = drive(socket, &links).await;
+            if connected.elapsed() >= Duration::from_secs(30) {
+                retry = Duration::from_millis(250)
+            }
+        }
+        links.send_replace(None);
+        let jitter = Duration::from_millis(u64::from(uuid::Uuid::new_v4().as_bytes()[0]));
+        tokio::time::sleep(retry + jitter).await;
+        retry = (retry * 2).min(Duration::from_secs(10));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dn7_protocol::{ErrorPayload, v1::Failure};
+    #[tokio::test(start_paused = true)]
+    async fn matching_reply_at_deadline_is_too_late() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let channel = Channel {
+            tx,
+            events: broadcast::channel(1).0,
+        };
+        let request = control::decode_relay(include_bytes!(
+            "../.deps/DN7-Core/contracts/v1/fixtures/valid/upstream/redeem.json"
+        ))
+        .unwrap();
+        let response = control::decode_server(include_bytes!(
+            "../.deps/DN7-Core/contracts/v1/fixtures/valid/downstream/accepted.json"
+        ))
+        .unwrap();
+        let op = channel.request(request);
+        tokio::pin!(op);
+        let pending = tokio::select! {
+            biased;
+            _ = &mut op => panic!("early completion"),
+            r = rx.recv() => r.unwrap(),
+        };
+        tokio::time::advance(RPC_TIMEOUT).await;
+        assert!(pending.reply.send(response).is_ok());
+        assert!(matches!(op.await, Err(ErrorCode::RelayUnavailable)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn old_channel_reply_at_23s_cannot_renew_at_20s_for_another_60s() {
+        use dn7_protocol::v1::lease::{LeaseError, RelayLease};
+        let Down::Renewed(response) = control::decode_server(include_bytes!(
+            "../.deps/DN7-Core/contracts/v1/fixtures/valid/downstream/renewed.json"
+        ))
+        .unwrap() else {
+            panic!("expected renewal")
+        };
+        let clock = Instant::now();
+        let grant = &response.payload;
+        let mut lease = RelayLease::new(
+            grant.session_id,
+            grant.session_lease_id,
+            grant.lease_ttl_ms,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let channel = Channel {
+            tx,
+            events: broadcast::channel(1).0,
+        };
+        tokio::time::advance(Duration::from_secs(20)).await;
+        let id = response.request_id;
+        let payload = lease.begin_renewal(id, clock.elapsed()).unwrap();
+        let renewal = channel.request(Up::Renew(dn7_protocol::v1::Correlated {
+            request_id: id,
+            payload,
+        }));
+        tokio::pin!(renewal);
+        let waiter = tokio::select! {
+            biased;
+            _ = &mut renewal => panic!("early completion"),
+            op = rx.recv() => op.unwrap()
+        };
+        drop(rx);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(waiter.reply.send(Down::Renewed(response)).is_ok());
+        assert!(matches!(renewal.await, Err(ErrorCode::RelayUnavailable)));
+        lease.discard_renewal(id).unwrap();
+        assert_eq!(
+            lease.accept_renewal(id, grant, clock.elapsed()),
+            Err(LeaseError::UnexpectedRenewal)
+        );
+        tokio::time::advance(Duration::from_secs(37)).await;
+        assert_eq!(lease.check(clock.elapsed()), Err(LeaseError::Expired));
+    }
+
+    #[tokio::test]
+    async fn unknown_denial_is_local_and_never_retried() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let channel = Channel {
+            tx,
+            events: broadcast::channel(1).0,
+        };
+        let msg = control::decode_relay(include_bytes!(
+            "../.deps/DN7-Core/contracts/v1/fixtures/valid/upstream/redeem.json"
+        ))
+        .unwrap();
+        let request = channel.request(msg);
+        tokio::pin!(request);
+        let waiter = tokio::select! {
+            biased;
+            _ = &mut request => panic!("early completion"),
+            op = rx.recv() => op.unwrap()
+        };
+        let wire =
+            include_str!("../.deps/DN7-Core/contracts/v1/fixtures/valid/downstream/error.json")
+                .replace("auth.invalid_grant", "future.new_denial")
+                .replace("true", "false");
+        let response = control::decode_server(wire.as_bytes()).unwrap();
+        let mut requests = Waiters::from([(waiter.id, waiter.reply)]);
+        dispatch(response, &mut requests, &channel.events).unwrap();
+        assert!(matches!(request.await, Err(ErrorCode::RelayUnavailable)));
+        assert!(requests.is_empty() && rx.is_empty() && channel.alive());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revocation_and_fatal_error_preempt_a_blocked_control_write() {
+        // The peer stops consuming after the handshake. The request below
+        // cannot fit into the duplex buffer even if no other frame is queued.
+        let (a, b) = tokio::io::duplex(1024);
+        let (client, peer) = tokio::join!(
+            ws::connect(a, "wss://relay.example/relay/v1/control", None),
+            ws::accept(b, "relay.example", ws::CONTROL_PATH, None)
+        );
+        let mut peer = peer.unwrap();
+        let (links, mut current) = watch::channel(None);
+        let task = tokio::spawn(async move { drive(client.unwrap(), &links).await });
+        current.changed().await.unwrap();
+        let link = current.borrow().clone().unwrap();
+        let mut events = link.subscribe();
+        let (reply, mut rx) = oneshot::channel();
+        link.tx
+            .try_send(Request {
+                deadline: Instant::now() + RPC_TIMEOUT,
+                id: RequestId::try_from(uuid::Uuid::new_v4()).unwrap(),
+                data: vec![b'x'; 8192],
+                reply,
+            })
+            .unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(link.tx.capacity(), LIMIT);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let revoked =
+            include_str!("../.deps/DN7-Core/contracts/v1/fixtures/valid/downstream/revoked.json");
+        let fatal =
+            include_str!("../.deps/DN7-Core/contracts/v1/fixtures/valid/downstream/error.json");
+        timeout(Duration::from_millis(100), async {
+            peer.send(Message::text(revoked)).await.unwrap();
+            let event = events.recv().await.unwrap();
+            assert_eq!(
+                Down::Revoked(event),
+                control::decode_server(revoked.as_bytes()).unwrap()
+            );
+            peer.send(Message::text(fatal)).await.unwrap();
+            link.closed().await;
+        })
+        .await
+        .unwrap();
+        assert!(rx.await.is_err());
+        assert!(task.await.unwrap().is_err());
+    }
+
+    fn deny(request_id: Option<RequestId>, fatal: bool) -> Down {
+        Down::Error(Failure {
+            request_id,
+            payload: ErrorPayload::new(ErrorCode::AuthInvalidGrant, fatal, false),
+        })
+    }
+    #[tokio::test]
+    async fn distinguish_request_denial_from_fatal_link_failure() {
+        let (events, _) = broadcast::channel(2);
+        let mut pending = Waiters::new();
+        let a = RequestId::try_from(uuid::Uuid::new_v4()).unwrap();
+        let b = RequestId::try_from(uuid::Uuid::new_v4()).unwrap();
+        let (at, ar) = oneshot::channel();
+        let (bt, mut br) = oneshot::channel();
+        pending.insert(a, at);
+        pending.insert(b, bt);
+        dispatch(deny(Some(a), false), &mut pending, &events).unwrap();
+        assert!(matches!(ar.await, Ok(Down::Error(_))));
+        assert!(br.try_recv().is_err());
+        assert_eq!(pending.len(), 1);
+        for id in [Some(b), None] {
+            assert!(dispatch(deny(id, true), &mut pending, &events).is_err())
+        }
+    }
+}

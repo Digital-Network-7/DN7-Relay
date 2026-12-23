@@ -1,0 +1,10 @@
+//! DN7 Relay runtime primitives.
+
+pub mod config;
+pub mod tls;
+pub mod ws;
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+mod control;
+pub mod runtime;
+pub mod session;
