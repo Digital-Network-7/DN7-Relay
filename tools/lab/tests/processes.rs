@@ -70,21 +70,9 @@ fn separate_authority_relay_and_browser_simulator() {
         std::thread::sleep(Duration::from_millis(40));
     }
     let out = smoke(&lab);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8(out.stdout)
-            .unwrap()
-            .lines()
-            .collect::<Vec<_>>(),
-        [
-            "session.ready 137x43 window=262144",
-            "session.closed revoked"
-        ]
-    );
+    // Never include child output in failure messages.
+    assert!(out.status.success(), "browser simulator failed");
+    assert!(out.stdout == b"session.ready 137x43 window=262144\nsession.closed revoked\n");
     assert!(out.stderr.is_empty());
     assert!(ready(settings.admin));
     let _ = lab.children[1].kill();

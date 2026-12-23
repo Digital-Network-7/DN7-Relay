@@ -102,6 +102,8 @@ One test limits a disposable `sftp-server` child to 4 KiB per regular file using
 
 Build only the production package with `cargo build --frozen --release -p dn7-relay --bin dn7-relay`. Each role validates its own configuration and [TLS identity](src/tls.rs) before opening listeners. Run the process tests as an unprivileged user.
 
+The [executable](src/main.rs) installs a process-wide Rust panic hook before starting Tokio. It prints a fixed diagnostic and omits the panic message, location and backtrace even with `RUST_BACKTRACE=full`. It does not catch panics or change unwinding. Startup failures also return fixed messages. [Process tests](tests/production.rs) verify rejected arguments and configurations without echoing captured diagnostics. OS crash reports, core dumps and output from other programs require separate controls.
+
 | Command | Behavior |
 | --- | --- |
 | `dn7-relay --check <dir>` | Load settings and identities, then exit without opening listeners. |

@@ -131,6 +131,41 @@ async fn exercise() -> Result<()> {
 }
 
 #[tokio::test]
+async fn startup_refusals_never_echo_arguments_paths_or_bad_configuration() -> Result<()> {
+    let marker = Uuid::new_v4().to_string();
+    let dir = std::env::temp_dir().join(format!("dn7-private-{marker}"));
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let root = PrivateDir(dir);
+    fs::write(
+        root.0.join("node.json"),
+        format!(r#"{{"{marker}":"{marker}"}}"#),
+    )?;
+    for mode in [
+        "--check",
+        "--standby",
+        "--local",
+        "--local-files",
+        "--local-routes",
+        &marker,
+    ] {
+        let result = timeout(
+            Duration::from_secs(10),
+            relay(mode, &root.0)
+                .env("RUST_BACKTRACE", "full")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output(),
+        )
+        .await??;
+        assert_eq!(result.status.code(), Some(1));
+        // Do not print the captured data, even on a regression in CI.
+        assert!(result.stdout.is_empty());
+        assert!(result.stderr == b"Startup refused. Check settings, TLS identity and mode (--check, --standby, --local, --local-files or --local-routes).\n");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn production_only_exposes_standby_probes() -> Result<()> {
     timeout(Duration::from_secs(10), exercise()).await?
 }

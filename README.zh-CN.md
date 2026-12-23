@@ -102,6 +102,8 @@ cargo test --frozen -p dn7-relay-lab --test processes
 
 执行 `cargo build --frozen --release -p dn7-relay --bin dn7-relay` 单独编译生产程序。各角色在监听前分别核验配置和所需的 [TLS 身份材料](src/tls.rs)。进程测试需要以非特权用户运行。
 
+[可执行程序](src/main.rs)在启动 Tokio 前为本进程安装 Rust panic 处理钩子。即使设置 `RUST_BACKTRACE=full`，也仅输出固定提示，不打印异常内容、位置或回溯。该钩子不捕获异常，也不改变栈展开行为。启动失败同样使用固定提示。[进程测试](tests/production.rs)覆盖错误参数和配置，断言失败时也不回显所捕获的内容。系统崩溃报告、内存转储和其他程序的输出仍需另行管控。
+
 | 命令 | 行为 |
 | --- | --- |
 | `dn7-relay --check <dir>` | 加载配置和身份材料后退出，不监听端口。 |

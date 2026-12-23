@@ -39,8 +39,23 @@ async fn command() -> Result<()> {
         Err("Live admission requires an approved target policy".into())
     }
 }
+// Keep the default unwinding behavior. Only replace the diagnostic, before
+// creating the runtime. Panic payloads and backtraces can include user data.
+fn install_panic_reporter() {
+    use std::io::Write;
+    std::panic::set_hook(Box::new(|_| {
+        let _ = std::io::stderr()
+            .write_all(b"DN7 Relay encountered an internal error. Panic details withheld.\n");
+    }));
+}
+
+fn main() -> ExitCode {
+    install_panic_reporter();
+    run()
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn run() -> ExitCode {
     if let Err(error) = command().await {
         if let Some(reason) = error.downcast_ref::<dn7_relay::managed::MeteredServiceStopped>() {
             eprintln!("{reason}");
@@ -52,4 +67,38 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{env, panic, process::Command};
+
+    #[test]
+    fn a_panic_never_prints_credentials_or_backtraces() {
+        const CHILD: &str = "DN7_PANIC_FIXTURE_CHILD";
+        const PRIVATE: &str = "dn7-synthetic-private-content";
+        // Panic hooks are process-wide. Trigger one only in an isolated copy
+        // of this test binary, never via a special mode in the shipped relay.
+        if env::var_os(CHILD).is_some() {
+            super::install_panic_reporter();
+            assert!(panic::catch_unwind(|| panic!("{PRIVATE}")).is_err());
+            return;
+        }
+        let child = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::a_panic_never_prints_credentials_or_backtraces",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("RUST_BACKTRACE", "full")
+            .output()
+            .unwrap();
+        assert!(child.status.success());
+        assert!(!String::from_utf8_lossy(&child.stdout).contains(PRIVATE));
+        assert!(!String::from_utf8_lossy(&child.stderr).contains(PRIVATE));
+        assert!(
+            child.stderr == b"DN7 Relay encountered an internal error. Panic details withheld.\n"
+        );
+    }
 }
