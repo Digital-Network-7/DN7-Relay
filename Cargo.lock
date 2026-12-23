@@ -560,6 +560,7 @@ dependencies = [
  "dn7-protocol",
  "futures-util",
  "http",
+ "nix",
  "rand 0.10.5",
  "rcgen",
  "russh",

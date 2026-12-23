@@ -8,7 +8,7 @@
 
 DN7 Relay 承担 DN7 数据转发。本地环境已支持 Core V1 会话授权与交互式 SSH 终端，包括有界输入、输出窗口、调整尺寸、撤销和退出状态。
 
-[本地联调环境](tools/lab/README.zh-CN.md)使用独立 HTTPS 授权服务和双向认证的 WSS 控制连接。既可用模拟目标注入故障，也可以运行本机回环 OpenSSH 的真实 PTY 与受限测试程序。[SSH 适配器](src/ssh.rs)在核验主机密钥后才请求身份。目前只有显式运行的测试工具提供目标策略，生产入口保持关闭。
+[本地联调环境](tools/lab/README.zh-CN.md)使用独立 HTTPS 授权服务和双向认证的 WSS 控制连接。既可用模拟目标注入故障，也可以运行本机回环 OpenSSH 的真实 PTY 与受限测试程序。[SSH 适配器](src/ssh.rs)在核验主机密钥后才请求身份。[本地节点](src/managed.rs)可连接独立的 DN7 Server，仅放行预先核准的回环目标。公网入口保持关闭。
 
 ## 构建与测试
 
@@ -49,14 +49,17 @@ cargo test --frozen -p dn7-relay-lab --test processes
 
 ## 生产程序
 
-执行 `cargo build --frozen --release -p dn7-relay --bin dn7-relay` 单独编译生产程序。当前仅提供两种模式。缺少[节点配置](src/config.rs)或所需的 [TLS 身份材料](src/tls.rs)，或加载校验失败时，两种模式均拒绝启动。
+执行 `cargo build --frozen --release -p dn7-relay --bin dn7-relay` 单独编译生产程序。当前提供三种模式。缺少[节点配置](src/config.rs)或所需的 [TLS 身份材料](src/tls.rs)，或加载校验失败时，三种模式均拒绝启动。
 
 | 命令 | 行为 |
 | --- | --- |
 | `dn7-relay --check <dir>` | 加载配置和身份材料后退出，不监听端口。 |
 | `dn7-relay --standby <dir>` | 仅在配置的本机回环管理地址提供 HTTP 探针。`/livez` 返回 200，`/readyz` 始终返回 503，`/metrics` 提供控制连接状态和已占用的会话槽位数。 |
+| `dn7-relay --local <dir>` | 领取一次性启动身份、检查独立签名器并完成控制连接后，接收已核准的本地 SSH 会话。 |
 
-目录中需要 `node.json`、`terminal.der`、`terminal.key`、`instance.der`、`instance.key` 和 `control-ca.der`。证书使用 DER，私钥使用 PKCS#8 DER。两种模式都不接收会话。生产部署请排除测试工具和测试凭据。
+目录中需要 `node.json`、`terminal.der`、`terminal.key`、`instance.der`、`instance.key` 和 `control-ca.der`。证书使用 DER，私钥使用 PKCS#8 DER。仅 `--local` 接收会话。可按[完整工作台测试](tools/lab/README.zh-CN.md#真实-server-与-openssh)进行隔离联调。生产部署请排除测试工具和测试凭据。
+
+本地节点还需 `instance.id`、`admission.json` 和专用的 `signer.sock`。目录由非特权服务账户独占。[配置示例](tools/lab/integrated.py)为 Server、Relay 和浏览器生成彼此独立的目录。每条授权绑定设备及版本、身份引用、本机端口、用户名、Ed25519 主机指纹、用户公钥和预算引用。SSH 适配器确认主机身份后才联系签名器，禁止回退到用户自己的 SSH 代理。此模式适用于可信预配置的单机联调，进程重启后须重新登记。动态注册、用户凭据交付和公网主机接入仍需单独开发。
 
 ## 相关项目
 

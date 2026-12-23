@@ -64,6 +64,9 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["user"] }
+
 [dev-dependencies]
 rand = "0.10"
 tokio = { workspace = true, features = ["test-util"] }

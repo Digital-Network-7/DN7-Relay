@@ -76,3 +76,17 @@ session.closed revoked
 [测试客户端](src/bin/lab-smoke.rs) 将 [Core 示例请求](https://github.com/Digital-Network-7/DN7-Core/blob/v0.1.0-rc.1/contracts/v1/fixtures/valid/request/create.json) 发到 `POST /api/v1/sessions`，通过 `DELETE /api/v1/sessions/{id}` 撤销授权。[测试 API](src/api.rs) 要求 Bearer 认证。创建响应丢失时，可用原始请求体和 `Idempotency-Key` 调用 `POST /api/v1/sessions/status` 查询状态。替换尚未兑换的票据时，向 `POST /api/v1/sessions/replace` 发送相同的请求，并附上当前的 `X-Ticket-Generation`。
 
 如果中继未就绪，请检查四个端口是否可用。中继的启动身份只能使用一次，即使进程崩溃也不能复用。重新执行整段命令即可生成新凭据。需要自动选择端口时，可运行 `cargo test --frozen -p dn7-relay-lab --test processes`。
+
+## 真实 Server 与 OpenSSH
+
+在 macOS 或 Linux 使用非特权账户，准备 Python 3、OpenSSH 服务端、ssh-agent、ssh-add 和 ssh-keygen。按[服务端构建说明](https://github.com/Digital-Network-7/DN7-Server/blob/main/README.zh-CN.md#启动)准备同级目录中的 Server 仓库和两边的 Core 依赖。在 Relay 仓库执行以下命令。
+
+```sh
+cargo build --workspace --bins --frozen
+(cd ../DN7-Server && cargo build --frozen)
+python3 -B tools/lab/integrated.py --check --server ../DN7-Server/target/debug/dn7-server
+```
+
+测试创建临时数据库和真实账户，经接口保存身份、设备，按对应策略重启 Server，启动独立签名器，再经真实 Relay 进程连接受限的 OpenSSH 终端。验证初始尺寸、调整窗口、中文、ANSI、Ctrl+C、退出码和注销。临时用户私钥载入专用签名器后即从磁盘移除，不修改系统信任库、用户 SSH 配置或现有代理。会话签发结果通过管道传给 WSS 客户端。Server 与 Relay 之间仅传递控制消息。
+
+去掉 `--check` 后，可以配合 `https://localhost:5173` 的 WebApp 使用，代理指向 `127.0.0.1:18700`。Relay 使用 17443、18443 和 19090 端口。启动器输出供浏览器测试使用的 `DN7_TEST_DIR` 私有目录，其中包含临时的 `account.json` 和 `terminal.der`。禁止将口令、证书及票据写入日志或提交到仓库。按 Ctrl+C 停止，临时数据库和身份随之清理。修改已授权设备或身份后，需重启整套夹具以恢复准入。

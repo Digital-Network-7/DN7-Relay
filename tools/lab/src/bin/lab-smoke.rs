@@ -11,7 +11,7 @@ use dn7_protocol::{
     types::{ByteCount, RequestId, TerminalSize},
     v1::{
         Correlated, MAX_JSON_BYTES, OUTPUT_WINDOW_BYTES, Reason,
-        http::decode_issued,
+        http::{Issued, decode_issued},
         terminal::{self, Attach, ClientMessage, RelayMessage},
     },
 };
@@ -200,13 +200,54 @@ async fn run(dir: &Path, pty: bool) -> Result<()> {
         .header(header::CONTENT_TYPE, "application/json");
     let issued = decode_issued(&api(&tls, addr, &auth, post, CREATE, StatusCode::CREATED).await?)?;
 
+    let session_id = issued.session_id;
+    let mut socket = attach(&cfg, &tls, issued, pty).await?;
+    if pty {
+        return check_pty(&mut socket).await;
+    }
+    let delete = Request::delete(format!("/api/v1/sessions/{session_id}"));
+    api(&tls, addr, &auth, delete, b"", StatusCode::NO_CONTENT).await?;
+    match event(&mut socket).await? {
+        RelayMessage::Closed(terminal::Closed {
+            reason: Reason::Revoked,
+            exit_code: None,
+        }) => Ok(()),
+        _ => Err("expected revocation".into()),
+    }
+}
+
+/// Only the disposable integration harness sends a live Server response on
+/// stdin. There is no token in the process arguments, log, or filesystem.
+async fn issued_pty(dir: &Path) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    let cfg = Settings::read(dir)?;
+    if cfg.terminal.ip() != Ipv4Addr::LOCALHOST || cfg.web_origin != dn7_relay_lab::WEB_ORIGIN {
+        return Err("invalid loopback endpoints".into());
+    }
+    let mut raw = Vec::new();
+    tokio::io::stdin()
+        .take(MAX_JSON_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .await?;
+    let issued = decode_issued(&raw)?;
+    let tls = tls::client(dir, "web-ca", None)?;
+    let mut socket = attach(&cfg, &tls, issued, true).await?;
+    check_pty(&mut socket).await
+}
+
+async fn attach(
+    cfg: &Settings,
+    tls: &TlsConnector,
+    issued: Issued,
+    pty: bool,
+) -> Result<TerminalSocket> {
     // The issuer cannot override the deployment's terminal destination.
     if !cfg.permits(&issued.relay_url)
         || issued.expires_at.unix_millis() <= chrono::Utc::now().timestamp_millis()
     {
         return Err("unapproved or expired assignment".into());
     }
-    let io = dial(&tls, cfg.terminal).await?;
+    let io = dial(tls, cfg.terminal).await?;
     let mut socket = ws::connect(io, &issued.relay_url, Some(&cfg.web_origin)).await?;
     let request_id = RequestId::try_from(Uuid::new_v4())?;
     let session_id = issued.session_id;
@@ -235,32 +276,29 @@ async fn run(dir: &Path, pty: bool) -> Result<()> {
         return Err("incorrect ready response".into());
     }
 
-    if pty {
-        return check_pty(&mut socket).await;
-    }
-    let delete = Request::delete(format!("/api/v1/sessions/{session_id}"));
-    api(&tls, addr, &auth, delete, b"", StatusCode::NO_CONTENT).await?;
-    match event(&mut socket).await? {
-        RelayMessage::Closed(terminal::Closed {
-            reason: Reason::Revoked,
-            exit_code: None,
-        }) => Ok(()),
-        _ => Err("expected revocation".into()),
-    }
+    Ok(socket)
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let (dir, pty) = match args.as_slice() {
-        [dir] => (dir, false),
-        [arg, dir] if arg == "--pty" => (dir, true),
+    let (dir, pty, live) = match args.as_slice() {
+        [dir] => (dir, false, false),
+        [arg, dir] if arg == "--pty" => (dir, true, false),
+        [arg, dir] if arg == "--issued" => (dir, true, true),
         _ => {
-            eprintln!("usage: lab-smoke [--pty] <directory>");
+            eprintln!("usage: lab-smoke [--pty|--issued] <directory>");
             return ExitCode::FAILURE;
         }
     };
-    match timeout(Duration::from_secs(30), run(Path::new(dir), pty)).await {
+    let check = async {
+        if live {
+            issued_pty(Path::new(dir)).await
+        } else {
+            run(Path::new(dir), pty).await
+        }
+    };
+    match timeout(Duration::from_secs(30), check).await {
         Ok(Ok(())) => {
             println!("session.ready 137x43 window={OUTPUT_WINDOW_BYTES}");
             if pty {

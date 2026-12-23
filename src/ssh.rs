@@ -44,6 +44,12 @@ pub struct Login {
 pub enum Method {
     Key(Arc<PrivateKey>),
     Password(Zeroizing<String>),
+    /// An explicit, already authorized signer stream. No environment lookup.
+    #[cfg(unix)]
+    Signer {
+        key: Arc<russh::keys::PublicKey>,
+        stream: tokio::net::UnixStream,
+    },
 }
 
 /// Only public host identity metadata can leave the handshake.
@@ -163,6 +169,14 @@ impl<P: Policy> Target for Ssh<P> {
                 handle
                     .authenticate_publickey(username, PrivateKeyWithHashAlg::new(key, None))
                     .await
+            }
+            #[cfg(unix)]
+            Method::Signer { key, stream } => {
+                let mut signer = russh::keys::agent::client::AgentClient::connect(stream);
+                handle
+                    .authenticate_publickey_with(username, (*key).clone(), None, &mut signer)
+                    .await
+                    .map_err(|_| russh::Error::SendError)
             }
             Method::Password(password) => {
                 handle

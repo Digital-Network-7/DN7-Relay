@@ -76,3 +76,17 @@ session.closed revoked
 The [client](src/bin/lab-smoke.rs) sends the [Core example request](https://github.com/Digital-Network-7/DN7-Core/blob/v0.1.0-rc.1/contracts/v1/fixtures/valid/request/create.json) to `POST /api/v1/sessions` and revokes access with `DELETE /api/v1/sessions/{id}`. The [test API](src/api.rs) requires bearer authentication. For a lost create response, `POST /api/v1/sessions/status` takes the original body and `Idempotency-Key`. To replace a pending ticket, send the same request to `POST /api/v1/sessions/replace` with the current `X-Ticket-Generation`.
 
 If readiness fails, check that all four ports are free. The relay claims its boot identity once, even if it crashes. Rerun the whole block with fresh credentials. For automatic port selection use `cargo test --frozen -p dn7-relay-lab --test processes`.
+
+## Real Server and OpenSSH
+
+Use an unprivileged account on macOS or Linux with Python 3, OpenSSH server, ssh-agent, ssh-add and ssh-keygen. Follow the [Server build instructions](https://github.com/Digital-Network-7/DN7-Server#run) in a sibling checkout and prepare both Core locks. From the Relay repository run the following commands.
+
+```sh
+cargo build --workspace --bins --frozen
+(cd ../DN7-Server && cargo build --frozen)
+python3 -B tools/lab/integrated.py --check --server ../DN7-Server/target/debug/dn7-server
+```
+
+This check creates a fresh Server database and account, saves an identity and device through the API, restarts Server with a matching policy, starts a separate SSH signer and opens a restricted OpenSSH PTY through the actual Relay binary. It verifies dimensions, UTF-8, ANSI, Ctrl+C, exit status and logout. The temporary SSH key goes into the isolated signer and is removed from disk before the test. The launcher never modifies the system trust store, user SSH configuration or existing agent. The session response goes to the WSS client through a pipe. Only the Server and Relay exchange control messages.
+
+Omit `--check` to start a browser workspace on `https://localhost:5173` with the WebApp proxy pointing at `127.0.0.1:18700`. Relay uses ports 17443, 18443 and 19090. The launcher prints `DN7_TEST_DIR` for the browser test harness. Read the temporary `account.json` and `terminal.der` only from that private directory. Keep passwords, certificates and tickets out of logs and source control. Stop with Ctrl+C. All credentials and the database are disposable. Start over after editing the authorized device or identity to restore admission.

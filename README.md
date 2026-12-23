@@ -8,7 +8,7 @@
 
 DN7 Relay handles the DN7 data plane. The local environment supports the Core V1 authorization lifecycle and an interactive SSH terminal with bounded input, output credit, window changes, cancellation and exit status.
 
-The [lab](tools/lab/README.md) uses an isolated authority on HTTPS and a mutually authenticated WSS control channel. Run either the simulated target for deterministic faults or a real loopback OpenSSH PTY with a restricted test program. The [SSH adapter](src/ssh.rs) validates the host key before requesting an identity. Only the explicit test tools supply a target policy at this stage. Production admission remains disabled.
+The [lab](tools/lab/README.md) uses an isolated authority on HTTPS and a mutually authenticated WSS control channel. Run either the simulated target for deterministic faults or a real loopback OpenSSH PTY with a restricted test program. The [SSH adapter](src/ssh.rs) validates the host key before requesting an identity. The [local node](src/managed.rs) accepts only pre-approved loopback targets with an independent DN7 Server. Public admission remains disabled.
 
 ## Build and test
 
@@ -49,14 +49,17 @@ The [pressure tests](tools/lab/tests/support/pressure.rs) cover a full output wi
 
 ## Production binary
 
-Build only the production package with `cargo build --frozen --release -p dn7-relay --bin dn7-relay`. The binary has two modes. Both refuse startup if the [node settings](src/config.rs) or required [TLS material](src/tls.rs) are missing or invalid.
+Build only the production package with `cargo build --frozen --release -p dn7-relay --bin dn7-relay`. All three modes refuse startup if the [node settings](src/config.rs) or required [TLS material](src/tls.rs) are missing or invalid.
 
 | Command | Behavior |
 | --- | --- |
 | `dn7-relay --check <dir>` | Load settings and identities, then exit without opening listeners. |
 | `dn7-relay --standby <dir>` | Serve HTTP probes on the configured loopback admin address. `/livez` returns 200, `/readyz` stays at 503 and `/metrics` exposes control connectivity and occupied slots. |
+| `dn7-relay --local <dir>` | Accept pinned loopback sessions after a single-boot claim, private signer checks and a successful control connection. |
 
-The directory must contain `node.json`, `terminal.der`, `terminal.key`, `instance.der`, `instance.key` and `control-ca.der`. Certificates use DER and private keys use PKCS#8 DER. Neither mode accepts sessions. Keep the test programs and credentials out of production deployments.
+The directory must contain `node.json`, `terminal.der`, `terminal.key`, `instance.der`, `instance.key` and `control-ca.der`. Certificates use DER and private keys use PKCS#8 DER. Only `--local` admits sessions. For an isolated end-to-end run, see [the workspace test](tools/lab/README.md#real-server-and-openssh). Keep test tools and temporary credentials out of production deployments.
+
+The local node also requires `instance.id`, `admission.json` and a dedicated `signer.sock` in a private directory owned by the unprivileged service user. The [provisioning example](tools/lab/integrated.py) creates separate directories for Server, Relay and browser. Each admitted target binds a device and version, identity reference, local port, login name, Ed25519 host fingerprint, user public key and budget reference. The SSH adapter contacts the signer only after authenticating the server. No fallback to the user's SSH agent is permitted. This is a single-machine integration mode. It requires trusted local provisioning and a fresh enrollment after a restart. Dynamic registration, user key delivery and public destinations remain separate work.
 
 ## Related projects
 

@@ -1,12 +1,18 @@
 //! No lab credentials, simulated target, or public authorization fallback.
-use dn7_relay::{Result, config::Settings, runtime, tls::Identity};
+use dn7_relay::{Result, config::Settings, managed::LocalNode, runtime, ssh::Ssh, tls::Identity};
 use std::{env, path::PathBuf, process::ExitCode};
 async fn command() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let (Some(mode), Some(dir), None) = (args.next(), args.next(), args.next()) else {
-        return Err("usage: dn7-relay --check|--standby <configuration-directory>".into());
+        return Err("usage: dn7-relay --check|--standby|--local <configuration-directory>".into());
     };
     let dir = PathBuf::from(dir);
+    if mode == "--local" {
+        let (settings, target) = LocalNode::load(&dir)?;
+        let identity = Identity::load(&dir)?;
+        target.claim()?;
+        return runtime::run(settings, identity, Ssh(target)).await;
+    }
     let settings = Settings::read(&dir)?;
     Identity::load(&dir)?;
     if mode == "--check" {
@@ -21,7 +27,9 @@ async fn command() -> Result<()> {
 #[tokio::main]
 async fn main() -> ExitCode {
     if command().await.is_err() {
-        eprintln!("Startup refused. Check settings, TLS identity and mode (--check or --standby).");
+        eprintln!(
+            "Startup refused. Check settings, TLS identity and mode (--check, --standby or --local)."
+        );
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

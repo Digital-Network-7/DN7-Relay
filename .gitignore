@@ -42,3 +42,8 @@ instance.claimed
 ssh-target.json
 __pycache__/
 *.pyc
+
+admission.json
+signer.sock
+relay.json
+account.json
