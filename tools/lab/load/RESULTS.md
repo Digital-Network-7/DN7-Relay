@@ -2,9 +2,9 @@
 
 **English** · [简体中文](RESULTS.zh-CN.md) · [Method and source revisions](README.md)
 
-Measured on 2026-12-23 UTC on a shared Darwin arm64 development machine with release builds, Python 3.9.6, Node.js 24.17.0 and ws 8.23.4. CPU and memory were not limited to the target hardware. All addresses were dynamic loopback addresses. The rate column denotes software pacing. Each run had its own workspace.
+Initial measurements taken on 2026-12-23 UTC on a shared Darwin arm64 development machine with release builds, Python 3.9.6, Node.js 24.17.0 and ws 8.23.4. CPU and memory were not limited to the target hardware. All addresses were dynamic loopback addresses. The rate column denotes software pacing. Each run had its own workspace.
 
-## Staircase
+## Initial staircase
 
 All times are milliseconds. The 20-probe unloaded baseline p95 was 0.617 ms at the 30 Mbps setting and 1.734 ms at the 200 Mbps setting. Mixed samples require observed file overlap. Each step included one simultaneous upload/download pair. Small groups and negative deltas reflect normal sampling variability.
 
@@ -30,7 +30,7 @@ Each step's pair exceeded the initial file burst. At 29 Mbps the 4,194,338-byte 
 
 Memory stayed above the initial idle level. From cycle 25 through 100, combined Relay RSS grew by 32 KiB at each setting. All sampled idle descriptor counts returned to 24. The file process consumed approximately 3.13 and 1.79 CPU seconds across each four-pair test respectively. Further measurement should check pacing granularity before extrapolating to smaller machines.
 
-## Thirty-minute hold
+## Initial thirty-minute hold
 
 The 30 Mbps software profile maintained 32 PTYs for 1800.010 seconds. A fresh baseline measured 0.534 ms echo p95. All 360 scheduled probe rounds ran, with extra probes during file operations and one final round. The 60 simultaneous upload/download pairs ran every 30 seconds. Traffic was periodic, with both file requests outstanding for a median of 601.781 ms per pair. Continuous file saturation remains untested.
 
@@ -58,6 +58,56 @@ A second series compared [the original queue](https://github.com/Digital-Network
 
 All six runs completed with matching bytes, four verified pairs, 158 closes and no net descriptor increase in either Relay role. The file process used about 88% less CPU time in the two 30 Mbps trials and 72% less in the 200 Mbps trial. Both 30 Mbps trials also showed a higher p95 response time at 32 terminals. Each probe waits for the preceding probe to finish and samples can differ in number. These shared-host samples warrant further testing under constrained CPU before changing limits.
 
+## Repeat with local revocation instrumentation
+
+This series used release builds of [Relay 37bd1e9](https://github.com/Digital-Network-7/DN7-Relay/commit/37bd1e9494609815c86f1310349cee6580937d760a8cdf26b4f7c2a81f1e1afb) and [Server e2791c1](https://github.com/Digital-Network-7/DN7-Server/commit/e2791c1b9a1e8fd2f68ed12df8229bc9de69944c349572c73193708057488dbf) with their own Core locks. Legacy counter mode was disabled. Server `a5eb1f5` in the stack check has the same runtime sources and adds tests, documentation and CI changes.
+
+The Candidate row reports an earlier two-hour observation on Relay `2e9f124` with instrumentation in progress and Server `c28f93b`. It predates the snapshot and duplicate-count fixes in `6518e5c`. Its measurements are excluded from the new build totals.
+
+### Connections and revocations
+
+Each run includes a baseline, four concurrency levels and another 100 serial opens and closes. Times below are in milliseconds.
+
+| Mbps | PTYs | Echoes | Open p95 | Echo p95 | Delta | Mixed p95 | E2E revoke p99 | Pair p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 30 | 1 | 23 | 90.618 | 1.203 | -0.685 | 3.647 | 1.106 | 992.475 |
+| 30 | 8 | 176 | 89.171 | 2.919 | +1.031 | 2.998 | 0.879 | 989.932 |
+| 30 | 16 | 352 | 89.526 | 4.311 | +2.423 | 4.373 | 1.330 | 994.857 |
+| 30 | 32 | 704 | 93.900 | 5.514 | +3.626 | 5.564 | 1.383 | 980.305 |
+| 200 | 1 | 15 | 92.575 | 1.488 | -0.272 | 0.514 | 1.723 | 506.812 |
+| 200 | 8 | 112 | 90.655 | 2.455 | +0.695 | 1.029 | 1.150 | 504.531 |
+| 200 | 16 | 240 | 89.277 | 6.842 | +5.082 | 1.530 | 6.483 | 507.439 |
+| 200 | 32 | 480 | 93.544 | 4.246 | +2.486 | 2.241 | 1.103 | 505.142 |
+
+- At 30 Mbps the baseline was 1.888 ms. For 158 local revocations, the p99 upper bound was 100 µs and the maximum was 127 µs. File payloads totalled 8,388,676 bytes each way. Descriptors went from 24 to a sampled peak of 126 and ended at 24.
+- At 200 Mbps the baseline was 1.760 ms. For 158 local revocations, the p99 upper bound was 110 µs and the maximum was 110 µs. File payloads totalled 33,554,500 bytes each way. Descriptors went from 24 to a sampled peak of 126 and ended at 24.
+
+### Periodic mixed load
+
+The 30 Mbps software profile assigns 1 Mbps to terminals and 29 Mbps to files. Each run starts with a new baseline. The driver probes every five seconds, uploads and downloads 2,097,169 bytes each way every 30 seconds and adds probes during transfers. Times are in milliseconds except for the local revocation bounds in microseconds.
+
+| Build | PTYs | Minutes | Echoes | Baseline p95 | Echo p95 | Delta | Mixed p95 | E2E revoke p99 | Local p99 bound µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Candidate | 32 | 120 | 171168 | 1.813 | 6.220 | +4.407 | 6.031 | 3.717 | 111 |
+| `37bd1e9` | 1 | 30 | 1393 | 1.875 | 1.438 | -0.437 | 1.234 | 4.910 | 87 |
+| `37bd1e9` | 8 | 30 | 11048 | 1.122 | 2.642 | +1.520 | 2.248 | 3.851 | 138 |
+| `37bd1e9` | 16 | 30 | 21744 | 1.281 | 3.649 | +2.368 | 3.195 | 3.985 | 72 |
+| `37bd1e9` | 32 | 30 | 42496 | 1.433 | 5.594 | +4.161 | 5.256 | 3.178 | 149 |
+
+Local revocations include the baseline terminal and one per PTY in the hold. With small samples the p99 can equal the maximum. Resource numbers sum the two Relay processes only. Peaks are sampled.
+
+| Build | PTYs | Minutes | Pairs | Bytes each way | FD start / peak / end | RSS start / peak / end KiB | Pair 10 → last KiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Candidate | 32 | 120 | 240 | 503320560 | 24 / 127 / 24 | 23104 / 37920 / 37920 | 37184 → 37840 |
+| `37bd1e9` | 1 | 30 | 60 | 125830140 | 24 / 33 / 24 | 23232 / 30304 / 30304 | 29952 → 30304 |
+| `37bd1e9` | 8 | 30 | 60 | 125830140 | 24 / 56 / 24 | 23248 / 31856 / 31856 | 31744 → 31856 |
+| `37bd1e9` | 16 | 30 | 60 | 125830140 | 24 / 79 / 24 | 23216 / 33696 / 33696 | 33616 → 33696 |
+| `37bd1e9` | 32 | 30 | 60 | 125830140 | 24 / 126 / 24 | 23248 / 37200 / 37200 | 37104 → 37200 |
+
+The four separate half-hour holds on `37bd1e9` returned 76,681 complete echoes and 240 verified file pairs, totalling 503,320,560 bytes in each direction. The largest echo p95 increase over the respective baselines was 4.161 ms. No local revocation exceeded 100 ms.
+
+All four descriptor counts returned to 24. RSS changed by +352, +112, +80, +96 KiB from pair 10 to the last pair in order of increasing concurrency. Memory after release remained above startup levels and warrants further observation. Other work on the shared host included cleaning separate debug build caches during the one-PTY hold.
+
 ## Remaining checks
 
-The remaining plateaus still need their own 30-minute runs, followed by a continuous two-hour test and checks under actual hardware constraints. Keep production concurrency limits unchanged based on these measurements alone.
+Repeat on isolated two-core, 2 GB machines under connection bursts, sustained saturation, slow clients and memory pressure, including revocations. Verify regional capacity, wide-area latency and provider accounting separately before setting production limits.
