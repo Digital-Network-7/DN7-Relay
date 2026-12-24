@@ -10,6 +10,8 @@ DN7 Relay handles the DN7 data plane. The local environment supports the Core V1
 
 The [lab](tools/lab/README.md) uses an isolated authority on HTTPS and a mutually authenticated WSS control channel. Run either the simulated target for deterministic faults or a real loopback OpenSSH PTY with a restricted test program. The [SSH adapter](src/ssh.rs) validates the host key before requesting an identity. The [local node](src/managed.rs) accepts only pre-approved loopback targets with an independent DN7 Server. Public admission remains disabled.
 
+Run `dn7-relay --verify-server DIR` for a [private one-shot identity check](https://github.com/Digital-Network-7/DN7-Server/blob/main/README.md#relay-identity-preflight) against the matching Server command. This checks a dedicated TLS 1.3 connection and exits. It cannot sign in as a business role, install an identity or start a session.
+
 ## Build and test
 
 On macOS or Linux, install [rustup](https://rustup.rs/), a C toolchain, Python 3 for the local test fixtures, OpenSSH server tools including `sftp-server` and Git with SHA-256 repository support. [rust-toolchain.toml](rust-toolchain.toml) selects Rust 1.100.1. The minimum supported version is 1.96.0.

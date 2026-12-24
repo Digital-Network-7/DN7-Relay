@@ -5,7 +5,7 @@ async fn command() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let (Some(mode), Some(dir)) = (args.next(), args.next()) else {
         return Err(
-            "usage: dn7-relay --check|--unpaired|--standby|--local|--local-files|--local-routes <configuration-directory> [--metering-dir <directory>]"
+            "usage: dn7-relay --check|--verify-server|--unpaired|--standby|--local|--local-files|--local-routes <configuration-directory> [--metering-dir <directory>]"
                 .into(),
         );
     };
@@ -19,6 +19,11 @@ async fn command() -> Result<()> {
         }
         _ => return Err("invalid role options".into()),
     };
+    if mode == "--verify-server" {
+        dn7_relay::preflight::verify_server(&dir).await?;
+        println!("Server identity verified. Admission remains disabled.");
+        return Ok(());
+    }
     if mode == "--local-routes" {
         return dn7_relay::routes::run(&dir).await;
     }
@@ -65,7 +70,7 @@ async fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
         eprintln!(
-            "Startup refused. Check settings, TLS identity and mode (--check, --unpaired, --standby, --local, --local-files or --local-routes)."
+            "Startup refused. Check settings, TLS identity and mode (--check, --verify-server, --unpaired, --standby, --local, --local-files or --local-routes)."
         );
         return ExitCode::FAILURE;
     }

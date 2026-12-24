@@ -171,6 +171,18 @@ pub(crate) async fn control<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     connect_exact(io, url, None, path).await
 }
 
+pub(crate) async fn preflight<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
+    io: S,
+) -> Result<Socket<S>, Rejected> {
+    connect_exact(
+        io,
+        "wss://api.dn7.cn/relay/v1/preflight",
+        None,
+        "/relay/v1/preflight",
+    )
+    .await
+}
+
 async fn connect_exact<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     io: S,
     url: &str,

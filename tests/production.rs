@@ -183,6 +183,7 @@ async fn startup_refusals_never_echo_arguments_paths_or_bad_configuration() -> R
     )?;
     for mode in [
         "--check",
+        "--verify-server",
         "--unpaired",
         "--standby",
         "--local",
@@ -202,7 +203,7 @@ async fn startup_refusals_never_echo_arguments_paths_or_bad_configuration() -> R
         assert_eq!(result.status.code(), Some(1));
         // Do not print the captured data, even on a regression in CI.
         assert!(result.stdout.is_empty());
-        assert!(result.stderr == b"Startup refused. Check settings, TLS identity and mode (--check, --unpaired, --standby, --local, --local-files or --local-routes).\n");
+        assert!(result.stderr == b"Startup refused. Check settings, TLS identity and mode (--check, --verify-server, --unpaired, --standby, --local, --local-files or --local-routes).\n");
     }
     Ok(())
 }

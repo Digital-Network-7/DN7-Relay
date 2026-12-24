@@ -10,6 +10,8 @@ DN7 Relay 承担 DN7 数据转发。本地环境已支持 Core V1 会话授权�
 
 [本地联调环境](tools/lab/README.zh-CN.md)使用独立 HTTPS 授权服务和双向认证的 WSS 控制连接。既可用模拟目标注入故障，也可以运行本机回环 OpenSSH 的真实 PTY 与受限测试程序。[SSH 适配器](src/ssh.rs)在核验主机密钥后才请求身份。[本地节点](src/managed.rs)可连接独立的 DN7 Server，仅放行预先核准的回环目标。公网入口保持关闭。
 
+运行 `dn7-relay --verify-server DIR` 可与配套 Server 命令执行[私有双向认证预检](https://github.com/Digital-Network-7/DN7-Server/blob/main/README.zh-CN.md#relay-双向认证预检)。程序完成一次专用 TLS 1.3 认证后退出，不能登记业务角色、安装身份或启动远程会话。
+
 ## 构建与测试
 
 在 macOS 或 Linux 上安装 [rustup](https://rustup.rs/)、本地测试需要的 Python 3、OpenSSH 服务端工具（含 `sftp-server`）、C 编译工具链和支持 SHA-256 仓库的 Git。[rust-toolchain.toml](rust-toolchain.toml) 固定 Rust 1.100.1，最低支持 1.96.0。

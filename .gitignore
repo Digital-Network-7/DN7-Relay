@@ -30,6 +30,7 @@ Thumbs.db
 *.pem
 *.key
 *.p12
+proof.json
 *.pfx
 *.pub
 id_ed25519

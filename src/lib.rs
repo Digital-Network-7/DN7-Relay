@@ -1,6 +1,7 @@
 //! DN7 Relay runtime primitives.
 
 pub mod config;
+pub mod preflight;
 pub mod tls;
 pub mod ws;
 
