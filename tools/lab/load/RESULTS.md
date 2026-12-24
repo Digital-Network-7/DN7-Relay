@@ -93,6 +93,7 @@ The 30 Mbps software profile assigns 1 Mbps to terminals and 29 Mbps to files. E
 | `37bd1e9` | 8 | 30 | 11048 | 1.122 | 2.642 | +1.520 | 2.248 | 3.851 | 138 |
 | `37bd1e9` | 16 | 30 | 21744 | 1.281 | 3.649 | +2.368 | 3.195 | 3.985 | 72 |
 | `37bd1e9` | 32 | 30 | 42496 | 1.433 | 5.594 | +4.161 | 5.256 | 3.178 | 149 |
+| `37bd1e9` | 32 | 120 | 169536 | 1.369 | 5.705 | +4.336 | 5.264 | 3.621 | 98 |
 
 Local revocations include the baseline terminal and one per PTY in the hold. With small samples the p99 can equal the maximum. Resource numbers sum the two Relay processes only. Peaks are sampled.
 
@@ -103,10 +104,13 @@ Local revocations include the baseline terminal and one per PTY in the hold. Wit
 | `37bd1e9` | 8 | 30 | 60 | 125830140 | 24 / 56 / 24 | 23248 / 31856 / 31856 | 31744 → 31856 |
 | `37bd1e9` | 16 | 30 | 60 | 125830140 | 24 / 79 / 24 | 23216 / 33696 / 33696 | 33616 → 33696 |
 | `37bd1e9` | 32 | 30 | 60 | 125830140 | 24 / 126 / 24 | 23248 / 37200 / 37200 | 37104 → 37200 |
+| `37bd1e9` | 32 | 120 | 240 | 503320560 | 24 / 126 / 24 | 23232 / 37664 / 37664 | 36800 → 37520 |
 
 The four separate half-hour holds on `37bd1e9` returned 76,681 complete echoes and 240 verified file pairs, totalling 503,320,560 bytes in each direction. The largest echo p95 increase over the respective baselines was 4.161 ms. No local revocation exceeded 100 ms.
 
 All four descriptor counts returned to 24. RSS changed by +352, +112, +80, +96 KiB from pair 10 to the last pair in order of increasing concurrency. Memory after release remained above startup levels and warrants further observation. Other work on the shared host included cleaning separate debug build caches during the one-PTY hold.
+
+A separate two-hour hold on the same build kept 32 PTYs open for 1,440 scheduled probe rounds and additional probes during 240 file pairs. It recorded 169,536 echoes at 5.705 ms p95. RSS changed by +720 KiB from pair 10 to the last pair. This run is excluded from the four half-hour totals.
 
 ## Remaining checks
 
