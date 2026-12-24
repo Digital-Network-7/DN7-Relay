@@ -71,31 +71,15 @@ async fn probe(addr: SocketAddr, path: &str) -> Result<String> {
     Ok(reply)
 }
 
-async fn exercise() -> Result<()> {
-    let path = std::env::temp_dir().join(format!("dn7-production-{}", Uuid::new_v4()));
-    fs::DirBuilder::new().mode(0o700).create(&path)?;
-    let root = PrivateDir(path);
-    let dir = &root.0;
-    let [terminal, admin, control] =
-        std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
-    let settings = Settings {
-        relay_id: Uuid::new_v4().try_into()?,
-        terminal: terminal.local_addr()?,
-        admin: admin.local_addr()?,
-        control: control.local_addr()?,
-        web_origin: "https://web.example.invalid".into(),
-        max_sessions: 1,
-    };
-    fs::write(dir.join("node.json"), serde_json::to_vec(&settings)?)?;
-    identities(dir)?;
-    // All ports are still reserved, so --check cannot rely on binding any of them.
-    assert!(relay("--check", dir).status().await?.success());
-    drop((terminal, admin));
-    assert_eq!(relay("--lab", dir).status().await?.code(), Some(1));
-
-    let mut standby = relay("--standby", dir).spawn()?;
+async fn only_probes(
+    mode: &str,
+    dir: &Path,
+    settings: &Settings,
+    control: &TcpListener,
+) -> Result<()> {
+    let mut child = relay(mode, dir).spawn()?;
     let live = loop {
-        assert!(standby.try_wait()?.is_none(), "standby exited early");
+        assert!(child.try_wait()?.is_none(), "{mode} exited early");
         if let Ok(response) = probe(settings.admin, "/livez").await {
             break response;
         }
@@ -121,7 +105,64 @@ async fn exercise() -> Result<()> {
     );
     control.set_nonblocking(true)?;
     assert_eq!(control.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
-    standby.kill().await?;
+    let metrics = probe(settings.admin, "/metrics").await?;
+    if mode == "--unpaired" {
+        assert!(metrics.starts_with("HTTP/1.1 404 "));
+    } else {
+        assert!(metrics.starts_with("HTTP/1.1 200 "));
+        assert!(metrics.contains("dn7_control_connected 0"));
+    }
+    child.kill().await?;
+    Ok(())
+}
+
+async fn exercise(mode: &str) -> Result<()> {
+    let path = std::env::temp_dir().join(format!("dn7-production-{}", Uuid::new_v4()));
+    fs::DirBuilder::new().mode(0o700).create(&path)?;
+    let root = PrivateDir(path);
+    let dir = &root.0;
+    let [terminal, admin, control] =
+        std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let settings = Settings {
+        relay_id: Uuid::new_v4().try_into()?,
+        terminal: terminal.local_addr()?,
+        admin: admin.local_addr()?,
+        control: control.local_addr()?,
+        web_origin: "https://web.example.invalid".into(),
+        max_sessions: 1,
+    };
+    fs::write(dir.join("node.json"), serde_json::to_vec(&settings)?)?;
+    if mode == "--unpaired" {
+        drop((terminal, admin));
+        for mode in [
+            "--check",
+            "--standby",
+            "--local",
+            "--local-files",
+            "--local-routes",
+        ] {
+            assert_eq!(relay(mode, dir).status().await?.code(), Some(1));
+        }
+        for extra in [vec!["--standby"], vec!["--metering-dir", "."]] {
+            assert_eq!(
+                relay("--unpaired", dir).args(extra).status().await?.code(),
+                Some(1)
+            );
+        }
+        let mut invalid = serde_json::to_value(&settings)?;
+        invalid["admin"] = format!("0.0.0.0:{}", settings.admin.port()).into();
+        fs::write(dir.join("node.json"), serde_json::to_vec(&invalid)?)?;
+        assert_eq!(relay("--unpaired", dir).status().await?.code(), Some(1));
+        fs::write(dir.join("node.json"), serde_json::to_vec(&settings)?)?;
+        return only_probes(mode, dir, &settings, &control).await;
+    }
+    identities(dir)?;
+    // All ports are reserved, so --check cannot rely on binding any of them.
+    assert!(relay("--check", dir).status().await?.success());
+    drop((terminal, admin));
+    assert_eq!(relay("--lab", dir).status().await?.code(), Some(1));
+
+    only_probes(mode, dir, &settings, &control).await?;
 
     fs::remove_file(dir.join("instance.key"))?;
     for mode in ["--check", "--standby"] {
@@ -142,6 +183,7 @@ async fn startup_refusals_never_echo_arguments_paths_or_bad_configuration() -> R
     )?;
     for mode in [
         "--check",
+        "--unpaired",
         "--standby",
         "--local",
         "--local-files",
@@ -160,12 +202,17 @@ async fn startup_refusals_never_echo_arguments_paths_or_bad_configuration() -> R
         assert_eq!(result.status.code(), Some(1));
         // Do not print the captured data, even on a regression in CI.
         assert!(result.stdout.is_empty());
-        assert!(result.stderr == b"Startup refused. Check settings, TLS identity and mode (--check, --standby, --local, --local-files or --local-routes).\n");
+        assert!(result.stderr == b"Startup refused. Check settings, TLS identity and mode (--check, --unpaired, --standby, --local, --local-files or --local-routes).\n");
     }
     Ok(())
 }
 
 #[tokio::test]
+async fn unpaired_only_exposes_private_health_checks_without_tls() -> Result<()> {
+    timeout(Duration::from_secs(10), exercise("--unpaired")).await?
+}
+
+#[tokio::test]
 async fn production_only_exposes_standby_probes() -> Result<()> {
-    timeout(Duration::from_secs(10), exercise()).await?
+    timeout(Duration::from_secs(10), exercise("--standby")).await?
 }

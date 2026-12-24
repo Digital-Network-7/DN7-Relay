@@ -23,6 +23,10 @@ fn ready<R: Role>(link: &watch::Receiver<Option<Link<R>>>) -> bool {
     link.borrow().as_ref().is_some_and(Link::alive)
 }
 
+fn liveness() -> Router {
+    Router::new().route("/livez", get(|| async { StatusCode::OK }))
+}
+
 fn probes<R: Role>(
     link: watch::Receiver<Option<Link<R>>>,
     slots: Arc<Semaphore>,
@@ -35,8 +39,7 @@ fn probes<R: Role>(
     let capacity = slots.clone();
     let admission = drain.clone();
     let policy = books.clone();
-    Router::new()
-        .route("/livez", get(|| async { StatusCode::OK }))
+    liveness()
         .route(
             "/readyz",
             get(move || async move {
@@ -101,6 +104,14 @@ fn probes<R: Role>(
                 metrics.into_response()
             }),
         )
+}
+
+/// An unpaired node cannot acquire a control link or become ready.
+pub async fn unpaired(settings: Settings) -> Result<()> {
+    settings.validate()?;
+    let app = liveness().route("/readyz", get(|| async { StatusCode::SERVICE_UNAVAILABLE }));
+    axum::serve(TcpListener::bind(settings.admin).await?, app).await?;
+    Ok(())
 }
 
 /// Standby exposes only private health probes without an admission policy.

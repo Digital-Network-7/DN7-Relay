@@ -100,19 +100,22 @@ cargo test --frozen -p dn7-relay-lab --test processes
 
 ## 生产程序
 
-执行 `cargo build --frozen --release -p dn7-relay --bin dn7-relay` 单独编译生产程序。各角色在监听前分别核验配置和所需的 [TLS 身份材料](src/tls.rs)。进程测试需要以非特权用户运行。
+执行 `cargo build --frozen --release -p dn7-relay --bin dn7-relay` 单独编译生产程序。所有模式都核验配置。除 `--unpaired` 外，各模式还需核验对应的 [TLS 身份材料](src/tls.rs)。进程测试需要以非特权用户运行。
 
 [可执行程序](src/main.rs)在启动 Tokio 前为本进程安装 Rust panic 处理钩子。即使设置 `RUST_BACKTRACE=full`，也仅输出固定提示，不打印异常内容、位置或回溯。该钩子不捕获异常，也不改变栈展开行为。启动失败同样使用固定提示。[进程测试](tests/production.rs)覆盖错误参数和配置，断言失败时也不回显所捕获的内容。系统崩溃报告、内存转储和其他程序的输出仍需另行管控。
 
 | 命令 | 行为 |
 | --- | --- |
 | `dn7-relay --check <dir>` | 加载配置和身份材料后退出，不监听端口。 |
+| `dn7-relay --unpaired <dir>` | 尚未预配身份时，仅读取 `node.json`。仅在回环管理地址提供 `/livez`（200）和 `/readyz`（始终为 503）。 |
 | `dn7-relay --standby <dir>` | 仅在配置的本机回环管理地址提供 HTTP 探针。`/livez` 返回 200，`/readyz` 始终返回 503，`/metrics` 提供控制连接状态和已占用的会话槽位数。 |
 | `dn7-relay --local <dir>` | 领取一次性启动身份、检查独立签名器并完成控制连接后，接收已核准的本地 SSH 会话。 |
 | `dn7-relay --local-files <dir>` | 在独立回环实例上处理 HTTPS 文件请求，通过单独认证的 Transfer V1 控制连接核验授权。 |
 | `dn7-relay --local-routes <dir>` | 使用独立的回环实例和双向 TLS 信任配置接收 Agent 待命连接。 |
 
-除单独预配的 Agent 待命角色外，目录中需要 `node.json`、`terminal.der`、`terminal.key`、`instance.der`、`instance.key` 和 `control-ca.der`。证书使用 DER，私钥使用 PKCS#8 DER。仅 `--local` 接收交互会话。文件角色使用独立的目录、实例、证书颁发机构及签名器。可按[完整工作台测试](tools/lab/README.zh-CN.md#真实-server-与-openssh)进行隔离联调。生产部署请排除测试工具和测试凭据。
+新节点可显式指定 `--unpaired`，并传入包含完整 [node.json](src/config.rs) 的目录。进程不读取密钥，不监听数据端口，不发起控制连接，也不接受额外参数。预配完成后，需用对应角色的命令重新启动。其他模式不会自动回退到 `--unpaired`。
+
+`--check`、`--standby`、`--local` 和 `--local-files` 的目录中需要 `node.json`、`terminal.der`、`terminal.key`、`instance.der`、`instance.key` 和 `control-ca.der`。证书使用 DER，私钥使用 PKCS#8 DER。仅 `--local` 接收交互会话。文件角色使用独立的目录、实例、证书颁发机构及签名器。可按[完整工作台测试](tools/lab/README.zh-CN.md#真实-server-与-openssh)进行隔离联调。生产部署请排除测试工具和测试凭据。
 
 本地节点还需 `instance.id`、`admission.json` 和专用的 `signer.sock`。目录由非特权服务账户独占。[配置示例](tools/lab/integrated.py)为 Server、Relay 和浏览器生成彼此独立的目录。每条授权绑定设备及版本、身份引用、本机端口、用户名、Ed25519 主机指纹、用户公钥和预算引用。SSH 适配器确认主机身份后才联系签名器，禁止回退到用户自己的 SSH 代理。此模式适用于可信预配置的单机联调，进程重启后须重新登记。动态注册、用户凭据交付和公网主机接入仍需单独开发。
 

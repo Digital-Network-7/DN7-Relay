@@ -5,7 +5,7 @@ async fn command() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let (Some(mode), Some(dir)) = (args.next(), args.next()) else {
         return Err(
-            "usage: dn7-relay --check|--standby|--local|--local-files|--local-routes <configuration-directory> [--metering-dir <directory>]"
+            "usage: dn7-relay --check|--unpaired|--standby|--local|--local-files|--local-routes <configuration-directory> [--metering-dir <directory>]"
                 .into(),
         );
     };
@@ -29,6 +29,9 @@ async fn command() -> Result<()> {
         return dn7_relay::managed::run(&dir, meter.as_deref()).await;
     }
     let settings = Settings::read(&dir)?;
+    if mode == "--unpaired" {
+        return runtime::unpaired(settings).await;
+    }
     Identity::load(&dir)?;
     if mode == "--check" {
         println!("Settings and TLS material loaded. Live admission is disabled.");
@@ -62,7 +65,7 @@ async fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
         eprintln!(
-            "Startup refused. Check settings, TLS identity and mode (--check, --standby, --local, --local-files or --local-routes)."
+            "Startup refused. Check settings, TLS identity and mode (--check, --unpaired, --standby, --local, --local-files or --local-routes)."
         );
         return ExitCode::FAILURE;
     }

@@ -100,19 +100,22 @@ One test limits a disposable `sftp-server` child to 4 KiB per regular file using
 
 ## Production binary
 
-Build only the production package with `cargo build --frozen --release -p dn7-relay --bin dn7-relay`. Each role validates its own configuration and [TLS identity](src/tls.rs) before opening listeners. Run the process tests as an unprivileged user.
+Build only the production package with `cargo build --frozen --release -p dn7-relay --bin dn7-relay`. All modes validate their configuration. Every mode except `--unpaired` also requires its own [TLS identity](src/tls.rs). Run the process tests as an unprivileged user.
 
 The [executable](src/main.rs) installs a process-wide Rust panic hook before starting Tokio. It prints a fixed diagnostic and omits the panic message, location and backtrace even with `RUST_BACKTRACE=full`. It does not catch panics or change unwinding. Startup failures also return fixed messages. [Process tests](tests/production.rs) verify rejected arguments and configurations without echoing captured diagnostics. OS crash reports, core dumps and output from other programs require separate controls.
 
 | Command | Behavior |
 | --- | --- |
 | `dn7-relay --check <dir>` | Load settings and identities, then exit without opening listeners. |
+| `dn7-relay --unpaired <dir>` | Before provisioning, read only `node.json`. Serve only `/livez` (200) and `/readyz` (always 503) on the loopback admin address. |
 | `dn7-relay --standby <dir>` | Serve HTTP probes on the configured loopback admin address. `/livez` returns 200, `/readyz` stays at 503 and `/metrics` exposes control connectivity and occupied slots. |
 | `dn7-relay --local <dir>` | Accept pinned loopback sessions after a single-boot claim, private signer checks and a successful control connection. |
 | `dn7-relay --local-files <dir>` | Serve HTTPS file requests on an independent, loopback-only instance and a separately authenticated Transfer V1 control stream. |
 | `dn7-relay --local-routes <dir>` | Accept Agent standby connections on a dedicated loopback instance with its own mTLS policy. |
 
-Except for the separate Agent role, the directory must contain `node.json`, `terminal.der`, `terminal.key`, `instance.der`, `instance.key` and `control-ca.der`. Certificates use DER and private keys use PKCS#8 DER. Only `--local` admits interactive sessions. The file role requires its own directory, instance, certificate authorities and signer. For an isolated end-to-end run, see [the workspace test](tools/lab/README.md#real-server-and-openssh). Keep test tools and temporary credentials out of production deployments.
+For a new node, run `--unpaired` explicitly with a directory containing a complete [node.json](src/config.rs). The process reads no keys, opens no data listener and makes no control connection. It rejects additional options. To activate a provisioned role, restart with the corresponding command. No other mode falls back to `--unpaired`.
+
+For `--check`, `--standby`, `--local` and `--local-files`, the directory must contain `node.json`, `terminal.der`, `terminal.key`, `instance.der`, `instance.key` and `control-ca.der`. Certificates use DER and private keys use PKCS#8 DER. Only `--local` admits interactive sessions. The file role requires its own directory, instance, certificate authorities and signer. For an isolated end-to-end run, see [the workspace test](tools/lab/README.md#real-server-and-openssh). Keep test tools and temporary credentials out of production deployments.
 
 The local node also requires `instance.id`, `admission.json` and a dedicated `signer.sock` in a private directory owned by the unprivileged service user. The [provisioning example](tools/lab/integrated.py) creates separate directories for Server, Relay and browser. Each admitted target binds a device and version, identity reference, local port, login name, Ed25519 host fingerprint, user public key and budget reference. The SSH adapter contacts the signer only after authenticating the server. No fallback to the user's SSH agent is permitted. This is a single-machine integration mode. It requires trusted local provisioning and a fresh enrollment after a restart. Dynamic registration, user key delivery and public destinations remain separate work.
 
