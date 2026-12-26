@@ -54,9 +54,29 @@ fn single(headers: &HeaderMap, name: &str) -> bool {
 }
 
 fn valid(request: &Request, host: &str, path: &str, origin: Option<&str>) -> bool {
+    // Browser URL serializers omit the default WSS port. Only the terminal
+    // listener has a browser peer, and its authority comes from SocketAddr.
+    // Derive the only other spelling from that address. Core still checks
+    // the complete request including duplicate Host and exact Origin.
+    let expected = if origin.is_some()
+        && path == TERMINAL_PATH
+        && let Some(ip) = host.strip_suffix(":443")
+        && request
+            .headers()
+            .get(http::header::HOST)
+            .is_some_and(|h| h.as_bytes() == ip.as_bytes())
+        && !ip.contains('%')
+        && host
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|a| a.to_string() == host)
+    {
+        ip
+    } else {
+        host
+    };
     handshake::valid(
         request,
-        host,
+        expected,
         path,
         origin.map_or(Peer::Machine, Peer::Browser),
     )

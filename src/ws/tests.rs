@@ -288,3 +288,49 @@ async fn network_handshake_enforces_its_own_smaller_frame_limit() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn browser_default_wss_port_matches_only_the_configured_terminal_ip() {
+    async fn upgrade(host: &str, wire: &str, browser: bool) -> bool {
+        let (io, mut peer) = duplex(16384);
+        let mut request = format!("{GET}\r\n").replace(HOST, wire);
+        if !browser {
+            request = request
+                .replace(TERMINAL_PATH, CONTROL_PATH)
+                .replace("Origin: https://app.example\r\n", "");
+        }
+        peer.write_all(request.as_bytes()).await.unwrap();
+        let origin = if browser { ORIGIN } else { None };
+        accept(io, host, route(origin), origin).await.is_ok()
+    }
+    for (configured, bare) in [("127.0.0.1:443", "127.0.0.1"), ("[::1]:443", "[::1]")] {
+        assert!(upgrade(configured, configured, true).await);
+        assert!(upgrade(configured, bare, true).await);
+        assert!(upgrade(configured, configured, false).await);
+        assert!(!upgrade(configured, bare, false).await);
+        assert!(!upgrade(&format!("{bare}:7443"), bare, true).await);
+        for extra in [
+            "\r\nHost: other.invalid",
+            "\r\nhOsT: 127.0.0.1",
+            "\r\nOrigin: https://app.example",
+            "\r\nCookie: private",
+            ":0443",
+            ":4430",
+            "@example.invalid",
+            ".",
+        ] {
+            assert!(!upgrade(configured, &format!("{bare}{extra}"), true).await);
+        }
+    }
+    for (configured, wrong) in [
+        ("127.0.0.1:443", "127.0.0.2"),
+        ("127.0.0.1:443", "localhost"),
+        ("127.0.0.1:443", "[::1]"),
+        ("[::1]:443", "::1"),
+        ("[::1]:443", "[0:0:0:0:0:0:0:1]"),
+        ("127.0.0.1:0443", "127.0.0.1"),
+        ("relay.example:443", "relay.example"),
+    ] {
+        assert!(!upgrade(configured, wrong, true).await);
+    }
+}
