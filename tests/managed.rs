@@ -332,3 +332,26 @@ fn bad_limit_configuration_never_falls_back_to_observation() {
     );
     n.refused();
 }
+
+#[test]
+fn managed_username_matches_the_inventory_scalar_limit_and_rejects_directional_controls() {
+    let f = Node::new();
+    let mut doc = f.provision.clone();
+    for name in ["汉".repeat(22), "汉".repeat(64), "𠮷".repeat(64)] {
+        doc["bindings"][0]["username"] = json!(name);
+        f.write("admission.json", &doc.to_string());
+        f.load();
+    }
+    for name in [
+        "a".repeat(65),
+        "汉".repeat(65),
+        "root\u{202e}".to_owned(),
+        "x\u{2066}".to_owned(),
+        "x\u{a0}y".to_owned(),
+        "\u{1f}x".to_owned(),
+    ] {
+        doc["bindings"][0]["username"] = json!(name);
+        f.write("admission.json", &doc.to_string());
+        f.refused();
+    }
+}

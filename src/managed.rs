@@ -199,12 +199,7 @@ impl LocalNode {
                 .and_then(|fp| STANDARD_NO_PAD.decode(fp).ok());
             let public = PublicKey::from_openssh(&binding.public_key)?;
             if !(1..=9_007_199_254_740_991).contains(&binding.device_version)
-                || binding.username.is_empty()
-                || binding.username.len() > 64
-                || binding
-                    .username
-                    .chars()
-                    .any(|c| c.is_control() || c.is_whitespace())
+                || !dn7_policy::ssh::valid_username(&binding.username)
                 || binding.port.get() < 1024
                 || [settings.control, settings.terminal, settings.admin]
                     .iter()
