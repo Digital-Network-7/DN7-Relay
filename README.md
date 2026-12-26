@@ -51,7 +51,9 @@ When a terminal or file renewal keeps or shortens the current deadline, Relay us
 
 The [pressure tests](tools/lab/tests/support/pressure.rs) cover a full output window, stalled input, excessive input, invalid cumulative receipts and drain cancellation. The real-time stall checks exercise both directions across multiple lease renewals.
 
-A 64 KiB input limit includes queued and outstanding bytes. Adjacent data is compacted into runs of at most 32 KiB. Repeated resizes merge only when there is no intervening input. A separate 512-command limit bounds metadata even for alternating single-byte writes and resizes. A blocked write or unacknowledged output with no progress for 30 seconds ends only that session.
+A 64 KiB input limit includes queued and outstanding bytes. Adjacent data is compacted into runs of at most 32 KiB. Repeated resizes merge only when there is no intervening input. A separate 512-command limit bounds metadata even for alternating single-byte writes and resizes.
+
+If an incoming message would exceed either input limit, Relay rejects the whole message and ends that session with `terminal.slow_consumer`. A stalled SSH write or resize, blocked output send, or missing output acknowledgment for 30 seconds uses the same fatal error. V1 cannot identify the direction from this code. Invalid acknowledgments still produce `protocol.invalid_state`.
 
 A remote status, signal or EOF stops new client input and cancels the pending SSH write. Trailing output and a close must arrive within one five-second deadline. Later notifications do not extend it. A signal has no synthetic numeric exit code. Revocation and other authority deadlines still take precedence.
 

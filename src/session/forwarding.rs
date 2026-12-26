@@ -3,7 +3,7 @@
 use super::*;
 use crate::usage::{Direction, Reservation, pacing::Traffic as Lane};
 use bytes::Bytes;
-use dn7_protocol::v1::{MAX_BINARY_BYTES, control::Renew};
+use dn7_protocol::v1::{MAX_BINARY_BYTES, control::Renew, flow::FlowError};
 use futures_util::stream::FuturesUnordered;
 use std::collections::VecDeque;
 
@@ -203,7 +203,10 @@ impl Owner {
             Message::Binary(data) if !data.is_empty() && !queue.finished => {
                 self.machine
                     .receive_input(data.len())
-                    .map_err(|_| ProtocolInvalidState)?;
+                    .map_err(|e| match e {
+                        FlowError::InputFull => ErrorCode::TerminalSlowConsumer,
+                        _ => ProtocolInvalidState,
+                    })?;
                 queue.data(&data)?;
             }
             Message::Binary(_) | Message::Ping(_) | Message::Pong(_) => {}

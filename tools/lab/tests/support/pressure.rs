@@ -180,12 +180,18 @@ async fn overflow_and_invalid_receipts_end_only_the_affected_session() {
     for len in [MAX_BINARY_BYTES, MAX_BINARY_BYTES, 1] {
         busy.send(Message::binary(vec![42; len])).await.unwrap();
     }
-    assert!(
-        matches!(event(&mut busy).await,Reply::Error(e) if e.payload.code()==ErrorCode::ProtocolInvalidState)
-    );
+    let Reply::Error(error) = event(&mut busy).await else {
+        panic!("overflow must end the affected session")
+    };
+    assert_eq!(error.payload.code(), ErrorCode::TerminalSlowConsumer);
+    assert!(error.payload.fatal());
+    assert!(!error.payload.retryable());
     close(&mut active).await;
     assert_eq!(rig.target.state.writes.load(SeqCst), 1);
     assert_eq!(rig.target.state.released.load(SeqCst), 3);
+    let totals = rig.books.totals().unwrap();
+    assert_eq!(totals.upload.confirmed + totals.upload.pending, 0);
+    assert_eq!(totals.upload.unknown, MAX_BINARY_BYTES as u64);
 }
 
 #[tokio::test]
@@ -281,27 +287,27 @@ async fn alternating_one_byte_inputs_and_resizes_exhaust_only_this_command_queue
 async fn real_stall_deadline_covers_both_directions_and_keeps_control_live() {
     // A real monotonic clock exercises control heartbeats and renewal while
     // each PTY is stalled. Both directions share a single wall-clock wait.
-    async fn stalled(stream: bool) {
+    async fn stalled(input: Option<Message>) {
         let rig = Rig::with_target(
             Fault::None,
             Duration::from_secs(12),
             Slow {
-                stream,
+                stream: input.is_none(),
                 ..Default::default()
             },
         )
         .await;
         let (mut socket, _) = rig.open(&rig.ticket("stall-deadline")).await;
         assert!(matches!(event(&mut socket).await, Reply::Ready(_)));
-        if stream {
-            for n in 0..OUTPUT_WINDOW_BYTES as usize / MAX_BINARY_BYTES {
-                frame(&mut socket, n as u8, MAX_BINARY_BYTES).await;
-            }
-        } else {
-            socket.send(Message::binary(vec![1])).await.unwrap();
+        if let Some(msg) = input {
+            socket.send(msg).await.unwrap();
             timeout(Duration::from_secs(2), rig.target.state.blocked.notified())
                 .await
                 .unwrap();
+        } else {
+            for n in 0..OUTPUT_WINDOW_BYTES as usize / MAX_BINARY_BYTES {
+                frame(&mut socket, n as u8, MAX_BINARY_BYTES).await;
+            }
         }
         let now = Instant::now();
         let next = timeout(Duration::from_secs(38), socket.next())
@@ -317,7 +323,13 @@ async fn real_stall_deadline_covers_both_directions_and_keeps_control_live() {
         assert!(now.elapsed() >= Duration::from_secs(27));
         assert_eq!(rig.target.state.released.load(SeqCst), 1);
     }
-    tokio::join!(stalled(true), stalled(false));
+    let resize = Client::Resize(TerminalSize::try_new(121, 35).unwrap());
+    let text = String::from_utf8(terminal::encode_client(&resize).unwrap()).unwrap();
+    tokio::join!(
+        stalled(None),
+        stalled(Some(Message::binary(vec![1]))),
+        stalled(Some(Message::text(text))),
+    );
 }
 
 fn metered(instance: Uuid, rate: u64, ceiling: u64) -> dn7_relay::usage::LocalBooks {
