@@ -45,6 +45,8 @@ The [process test](tools/lab/tests/processes.rs) picks loopback ports, creates d
 
 ## Connection draining
 
+[Relay admission V1](https://github.com/Digital-Network-7/DN7-Core/tree/2d01779f8bf4a9b5fdf5caefab937c5265062c0201f015a2fe2486b76b39d257/contracts/admission/v1) is negotiated separately on the terminal and file control channels. A participating Relay sends its initial status before serving control RPCs, refreshes readiness every five seconds and signals a stop on drain or when it issues its last forwarding permit. The last write can still complete under the original deadline. During a stop or after 15 seconds without fresh readiness, Server withholds new capabilities, tickets and redemptions. A stop persists for the life of that connection. Reconnects recheck local state. Upgrade both ends to get this behavior. Legacy connections keep local limits but may still issue unusable tickets.
+
 The public TCP listener for terminals, file transfers or Agent standby pauses new accepts on transient `accept` errors. Delays start at 10 ms for connection errors or 100 ms for resource pressure, doubling up to one second. Existing work, deadlines and drain signals remain active. A hard error or another failure after 40 waits or 30 seconds of consecutive failures still stops the service. Private HTTP probes keep their own listener behavior.
 
 Check descriptor and memory usage if `listener retry scheduled` recurs. The listener warns at most once every 15 seconds and logs `listener recovered` on the next successful accept after a warning. Queued handshakes can still fill all available slots after recovery. The existing admission limit continues to reject excess connections.

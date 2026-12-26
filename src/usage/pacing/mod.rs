@@ -154,7 +154,15 @@ impl Access {
         tokio::select! {
             biased;
             _=gate.closed()=>Err(Error::Capacity),
-            grant=ticket.acquire(writer)=>grant,
+            grant=ticket.acquire(writer)=>{
+                let (reservation, exhausted) = grant?;
+                if exhausted {
+                    // The engine lock is released. Wake all control observers
+                    // without reducing the deadline on already issued permits.
+                    gate.0.send_if_modified(|window| std::mem::replace(&mut window.admit, false));
+                }
+                Ok(reservation)
+            },
         }
     }
 }
@@ -226,6 +234,19 @@ impl LocalBooks {
                 && Instant::now() < window.expires
                 && pacer.remaining().is_ok_and(|n| n > 0)
         })
+    }
+    /// A watch, not a single-consumer event. A new observer sees a prior
+    /// drain or last issued permit even if the change raced registration.
+    pub(crate) async fn admission_closed(&self) {
+        let Some(pacer) = &self.pacer else {
+            return std::future::pending().await;
+        };
+        let mut gate = pacer.gate.0.subscribe();
+        let until = gate.borrow().expires;
+        tokio::select! {
+            _ = gate.wait_for(|window| !window.admit) => (),
+            _ = sleep_until(until) => (),
+        }
     }
     /// Drain is monotonic. Existing tasks can use only their earlier
     /// allocation until the earliest deadline. A hard stop has no grace.

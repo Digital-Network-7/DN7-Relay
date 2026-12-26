@@ -272,6 +272,46 @@ async fn client_rejects_invalid_wss_targets_before_sending_any_request() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn admission_echo_needs_a_business_offer_and_a_single_matching_version() {
+    for path in [
+        dn7_protocol::metering::v1::CONTROL_PATH,
+        dn7_protocol::route::v1::CONTROL_PATH,
+        dn7_protocol::network::v1::CONTROL_PATH,
+    ] {
+        let (a, b) = duplex(2048);
+        let url = format!("wss://authority.example{path}");
+        let (result, _) = tokio::join!(
+            control(a, &url, path),
+            reply(b, "X-DN7-Admission: 1\r\n", &[])
+        );
+        assert!(result.is_err());
+    }
+    for (url, origin) in [
+        (URL, ORIGIN),
+        ("wss://authority.example/relay/v1/control", None),
+    ] {
+        let (a, b) = duplex(2048);
+        let (result, _) = tokio::join!(
+            connect(a, url, origin),
+            reply(b, "X-DN7-Admission: 1\r\n", &[])
+        );
+        assert!(result.is_err());
+    }
+    for path in [CONTROL_PATH, dn7_protocol::transfer::v1::CONTROL_PATH] {
+        for header in [
+            "X-DN7-Admission: 1\r\nx-dn7-admission: 1\r\n",
+            "X-DN7-Admission: 0\r\n",
+            "X-DN7-Admission: 1, 1\r\n",
+        ] {
+            let (a, b) = duplex(2048);
+            let url = format!("wss://authority.example{path}");
+            let (result, _) = tokio::join!(control(a, &url, path), reply(b, header, &[]));
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn network_handshake_enforces_its_own_smaller_frame_limit() {
     use dn7_protocol::network::v1::{CONTROL_PATH, MAX_BYTES};
     let (a, b) = duplex(2048);
@@ -281,6 +321,7 @@ async fn network_handshake_enforces_its_own_smaller_frame_limit() {
     let (link, _peer) = tokio::join!(control(a, &url, CONTROL_PATH), reply(b, "", &header));
     assert!(
         link.unwrap()
+            .0
             .next()
             .now_or_never()
             .unwrap()

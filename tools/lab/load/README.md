@@ -34,6 +34,12 @@ Use `--bin-dir` to point at a different local directory containing both `lab-ini
 
 Each run measures a fresh single-terminal baseline before the requested profile. PTYs open in sequence to focus on maintained capacity. The runs do not measure burst admission or a browser's connection limits. The harness does not modify Server authorization, SSH limits, the terminal ceiling or the account tier. The private file role's ceiling is reduced to two slots.
 
+## Check local admission
+
+With the same prerequisites, run `python3 -B tools/lab/load/admission.py --bin-dir target/release --server "$bin"`. The disposable test drains each Relay during an active task and separately spends its last permit. Within a one-second loopback observation window, expect no capabilities and a 503 for a fresh creation. Verify the original task, the other service and final metering. The observation window is a test bound, not a network latency guarantee.
+
+Use `--expect-baseline` only with a deliberately selected legacy peer. It requires the old 201 result and checks the destination before cancelling that unused ticket.
+
 ## Read the observations
 
 - Standard output contains one JSON object per line. Keep stdout separate from diagnostics. A run is complete only with a final `complete` event and a zero exit status. Any failed authorization, malformed response, missing echo, unexpected close, missing overlap, file mismatch or unreconciled usage stops the run. There are no automatic retries of uncertain writes.

@@ -330,6 +330,10 @@ async fn serve_bound<S: Service>(
         settings.control_pin,
         links,
         revocations,
+        control::Source {
+            drain: drain.clone(),
+            books: settings.policy.books(),
+        },
     );
     let listen = async move {
         let mut incoming = accept::Accept::default();

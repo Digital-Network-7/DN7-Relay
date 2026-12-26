@@ -99,7 +99,7 @@ impl Endpoint {
                 Some(&self.pin),
                 wire::CONTROL_PATH,
             );
-            if let Ok(Ok((socket, server_valid))) = timeout(TIMEOUT, open).await {
+            if let Ok(Ok((socket, server_valid, false))) = timeout(TIMEOUT, open).await {
                 let connected = Instant::now();
                 let live = self.valid.intersect(server_valid);
                 // Dropping the connection also discards the entire mirror. A

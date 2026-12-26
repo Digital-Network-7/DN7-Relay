@@ -14,7 +14,9 @@ impl Config {
         {
             return Err("unapproved metering controller".into());
         }
-        Ok(ws::control(stream, &format!("wss://{addr}{}", Meter::PATH), Meter::PATH).await?)
+        let (socket, _) =
+            ws::control(stream, &format!("wss://{addr}{}", Meter::PATH), Meter::PATH).await?;
+        Ok(socket)
     }
     /// Single boot, single authenticated owner. Never migrate old work to
     /// another link, or restart admission without application authorization.

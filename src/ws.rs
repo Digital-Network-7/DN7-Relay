@@ -1,6 +1,7 @@
 //! WebSocket upgrades over pre-authenticated TLS transports.
 mod frames;
 
+use dn7_protocol::admission::v1 as admission;
 use dn7_protocol::handshake::{self, PREFLIGHT_PATH, Peer};
 use dn7_protocol::v1::{MAX_BINARY_BYTES, MAX_JSON_BYTES};
 use http::{HeaderMap, StatusCode};
@@ -141,14 +142,16 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     url: &str,
     origin: Option<&str>,
 ) -> Result<Socket<S>, Rejected> {
-    connect_exact(io, url, origin, route(origin)).await
+    connect_exact(io, url, origin, route(origin), false)
+        .await
+        .map(|(socket, _)| socket)
 }
 
 pub(crate) async fn control<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     io: S,
     url: &str,
     path: &'static str,
-) -> Result<Socket<S>, Rejected> {
+) -> Result<(Socket<S>, bool), Rejected> {
     if !matches!(
         path,
         CONTROL_PATH
@@ -159,7 +162,7 @@ pub(crate) async fn control<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     ) {
         return Err(Rejected);
     }
-    connect_exact(io, url, None, path).await
+    connect_exact(io, url, None, path, admission::supported(path)).await
 }
 
 pub(crate) async fn preflight<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
@@ -170,8 +173,10 @@ pub(crate) async fn preflight<S: AsyncRead + AsyncWrite + Send + Unpin + 'static
         &format!("wss://api.dn7.cn{PREFLIGHT_PATH}"),
         None,
         PREFLIGHT_PATH,
+        false,
     )
     .await
+    .map(|(socket, _)| socket)
 }
 
 async fn connect_exact<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
@@ -179,7 +184,8 @@ async fn connect_exact<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     url: &str,
     origin: Option<&str>,
     path: &str,
-) -> Result<Socket<S>, Rejected> {
+    offer: bool,
+) -> Result<(Socket<S>, bool), Rejected> {
     let authority = url
         .strip_prefix("wss://")
         .and_then(|rest| rest.strip_suffix(path))
@@ -202,6 +208,12 @@ async fn connect_exact<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
         request
             .headers_mut()
             .insert("origin", expected.parse().map_err(|_| Rejected)?);
+    }
+    if offer {
+        request.headers_mut().insert(
+            admission::HEADER,
+            http::HeaderValue::from_static(admission::VERSION),
+        );
     }
     let terminal = origin.is_some();
     let mut limits = config(terminal);
@@ -227,7 +239,7 @@ async fn connect_exact<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     {
         return Err(Rejected);
     }
-    Ok(socket)
+    Ok((socket, admission::negotiate(h, offer).ok_or(Rejected)?))
 }
 
 #[cfg(test)]

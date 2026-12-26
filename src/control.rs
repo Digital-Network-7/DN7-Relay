@@ -1,5 +1,7 @@
 //! One authenticated transport owns all its waiters. A reconnect gets a new
 //! mailbox and revocation stream. No request can migrate to another generation.
+mod admission;
+pub(crate) use admission::Source;
 mod observation;
 use crate::{Result, ws};
 use dn7_protocol::{
@@ -207,14 +209,24 @@ pub(crate) async fn drive<S: AsyncRead + AsyncWrite + Unpin, R: Role>(
     sock: ws::Socket<S>,
     links: &watch::Sender<Option<Link<R>>>,
 ) -> Result<()> {
-    drive_observed(sock, links, Revocations::default()).await
+    drive_observed(sock, links, Revocations::default(), None).await
 }
 
 async fn drive_observed<S: AsyncRead + AsyncWrite + Unpin, R: Role>(
-    sock: ws::Socket<S>,
+    mut sock: ws::Socket<S>,
     links: &watch::Sender<Option<Link<R>>>,
     revocations: Revocations,
+    source: Option<&Source>,
 ) -> Result<()> {
+    // Do not publish the generation or start its heartbeat until the first
+    // negotiated frame has been sent. Read local state afresh on reconnect.
+    let active = if let Some(source) = source {
+        let state = source.current();
+        timeout(RPC_TIMEOUT, sock.send(Message::text(state.wire()))).await??;
+        source.active(state)
+    } else {
+        None
+    };
     let (tx, mut rx) = mpsc::channel(LIMIT);
     let (events, _) = broadcast::channel(LIMIT);
     let (failed, mut failure) = watch::channel(false);
@@ -253,8 +265,13 @@ async fn drive_observed<S: AsyncRead + AsyncWrite + Unpin, R: Role>(
         };
         let mut heartbeat = tokio::time::interval_at(first, period);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut notice = std::pin::pin!(admission::next(active));
         loop {
             let outbound = tokio::select! {
+                state = &mut notice => {
+                    notice.set(admission::next(active.and_then(|s|s.active(state))));
+                    Message::text(state.wire())
+                }
                 request = rx.recv() => {
                     let r = match request.ok_or("connection owner ended")?{
                         Outbound::Call(r)=>r,
@@ -302,6 +319,7 @@ pub(crate) async fn connect_control(
 ) -> Result<(
     ws::Socket<tokio_rustls::client::TlsStream<TcpStream>>,
     crate::tls::validity::Window,
+    bool,
 )> {
     let stream = TcpStream::connect(addr).await?;
     let stream = tls.connect(addr.ip().into(), stream).await?;
@@ -319,7 +337,8 @@ pub(crate) async fn connect_control(
     let (valid, _) =
         crate::tls::validity::Window::read(server.as_ref(), crate::tls::validity::Role::Server)?;
     let url = format!("wss://{addr}{}", path);
-    Ok((ws::control(stream, &url, path).await?, valid))
+    let (socket, enabled) = ws::control(stream, &url, path).await?;
+    Ok((socket, valid, enabled))
 }
 
 pub(crate) async fn reconnect(retry: &mut Duration) {
@@ -334,16 +353,17 @@ pub(crate) async fn supervise<R: Role>(
     pin: Option<rustls::pki_types::CertificateDer<'static>>,
     links: watch::Sender<Option<Link<R>>>,
     revocations: Revocations,
+    source: Source,
 ) {
     let mut retry = Duration::from_millis(250);
     loop {
         let open = connect_control(addr, &tls, pin.as_ref(), R::PATH);
-        if let Ok(Ok((socket, valid))) = timeout(RPC_TIMEOUT, open).await {
+        if let Ok(Ok((socket, valid, enabled))) = timeout(RPC_TIMEOUT, open).await {
             let connected = Instant::now();
             tokio::select! {
                 biased;
                 _=valid.expired()=>(),
-                _=drive_observed(socket,&links,revocations.clone())=>(),
+                _=drive_observed(socket,&links,revocations.clone(),enabled.then_some(&source))=>(),
             }
             if connected.elapsed() >= Duration::from_secs(30) {
                 retry = Duration::from_millis(250)
@@ -367,7 +387,9 @@ pub(crate) async fn test_peer<R: Role>() -> (
     );
     let (links, mut current) = watch::channel(None::<Link<R>>);
     tokio::spawn(async move {
-        let _ = drive(local.unwrap(), &links).await;
+        let (socket, negotiated) = local.unwrap();
+        assert!(!negotiated);
+        let _ = drive(socket, &links).await;
     });
     current.changed().await.unwrap();
     let link = current.borrow().clone().unwrap();

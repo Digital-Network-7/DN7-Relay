@@ -256,13 +256,13 @@ impl Engine {
         self.cursor[plan.class] = (self.cursor[plan.class] + plan.order.2 + 1) % ORDER.len();
         self.queue.remove(plan.index);
         self.signal();
-        Ok(Step::Grant(reservation))
+        Ok(Step::Grant(reservation, self.remaining == 0))
     }
 }
 enum Step {
     AwaitTurn,
     Sleep(Instant),
-    Grant(Reservation),
+    Grant(Reservation, bool),
 }
 pub(super) struct Ticket {
     engine: Arc<Mutex<Engine>>,
@@ -315,7 +315,7 @@ impl Ticket {
             done: false,
         })
     }
-    pub(super) async fn acquire(&mut self, writer: &Writer) -> Result<Reservation> {
+    pub(super) async fn acquire(&mut self, writer: &Writer) -> Result<(Reservation, bool)> {
         loop {
             let step = self
                 .engine
@@ -327,9 +327,9 @@ impl Ticket {
                 Step::Sleep(at) => {
                     tokio::select! {_=sleep_until(at)=>(),_=self.signal.notified()=>()}
                 }
-                Step::Grant(reservation) => {
+                Step::Grant(reservation, exhausted) => {
                     self.done = true;
-                    return Ok(reservation);
+                    return Ok((reservation, exhausted));
                 }
             }
         }
