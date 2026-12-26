@@ -53,6 +53,8 @@ The [pressure tests](tools/lab/tests/support/pressure.rs) cover a full output wi
 
 A 64 KiB input limit includes queued and outstanding bytes. Adjacent data is compacted into runs of at most 32 KiB. Repeated resizes merge only when there is no intervening input. A separate 512-command limit bounds metadata even for alternating single-byte writes and resizes.
 
+V1 acknowledges output only. An empty browser send buffer cannot confirm an SSH write. When less than 32 KiB of input space remains, Relay can defer reading the next browser message for up to 50 ms. It resumes early when a maximum-size message fits, output credit runs out, or a stall deadline would fall inside the wait. Further traffic cannot restart this wait until at least 32 KiB is free. User close, resize and output receipts share this stream. SSH output, renewals, revocation and deadlines continue independently.
+
 If an incoming message would exceed either input limit, Relay rejects the whole message and ends that session with `terminal.slow_consumer`. A stalled SSH write or resize, blocked output send, or missing output acknowledgment for 30 seconds uses the same fatal error. V1 cannot identify the direction from this code. Invalid acknowledgments still produce `protocol.invalid_state`.
 
 A remote status, signal or EOF stops new client input and cancels the pending SSH write. Trailing output and a close must arrive within one five-second deadline. Later notifications do not extend it. A signal has no synthetic numeric exit code. Revocation and other authority deadlines still take precedence.

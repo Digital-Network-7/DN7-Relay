@@ -3,7 +3,7 @@
 use super::*;
 use crate::usage::{Direction, Reservation, pacing::Traffic as Lane};
 use bytes::Bytes;
-use dn7_protocol::v1::{MAX_BINARY_BYTES, control::Renew, flow::FlowError};
+use dn7_protocol::v1::{INPUT_QUEUE_BYTES, MAX_BINARY_BYTES, control::Renew, flow::FlowError};
 use futures_util::stream::FuturesUnordered;
 use std::collections::VecDeque;
 
@@ -44,6 +44,7 @@ pub trait PtyWriter: Send {
 // metadata separately from Core's byte credit, including one-byte inputs
 // interleaved with window changes. Each data run owns its compact storage.
 const COMMAND_LIMIT: usize = 512;
+const INPUT_DRAIN: Duration = Duration::from_millis(50);
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 
 enum Pending {
@@ -55,8 +56,31 @@ enum Pending {
 struct InputQueue {
     commands: VecDeque<Pending>,
     finished: bool,
+    resume_at: Option<Instant>,
 }
 impl InputQueue {
+    // V1 has no SSH input receipts. Give a burst one short chance to drain
+    // before reading a message that might not fit. Never hold an extra frame.
+    fn pause_until(
+        &mut self,
+        pending: usize,
+        credit: usize,
+        stall: Option<Instant>,
+    ) -> Option<Instant> {
+        if self.finished || pending <= INPUT_QUEUE_BYTES - MAX_BINARY_BYTES {
+            self.resume_at = None;
+            return None;
+        }
+        let now = Instant::now();
+        let until = self.resume_at.get_or_insert(now + INPUT_DRAIN);
+        // ACKs, resizes and user close share this stream. Once resumed,
+        // never pause again until a full input frame fits.
+        if credit == 0 || stall.is_some_and(|by| by <= *until) {
+            *until = (*until).min(now);
+        }
+        (*until > now).then_some(*until)
+    }
+
     fn append(&mut self, item: Pending) -> Outcome<()> {
         if self.commands.len() >= COMMAND_LIMIT {
             return Err(ErrorCode::TerminalSlowConsumer);
@@ -291,6 +315,7 @@ impl Owner {
             }
             let stall = output_stall.into_iter().chain(input_stall).min();
             let may_read = early.is_empty() && to_web.is_empty() && credit > 0;
+            let resume = queue.pause_until(self.machine.pending_input(), credit, stall);
             tokio::select! {
                 biased;
                 _ = &mut end => return Err(RelayUnavailable),
@@ -353,7 +378,12 @@ impl Owner {
                 event = async {
                     // Fair selection between two high-volume data sources.
                     tokio::select! {
-                        frame = browser.next() => Traffic::Client(frame),
+                        frame = async {
+                            if let Some(at) = resume {
+                                sleep_until(at).await;
+                            }
+                            browser.next().await
+                        } => Traffic::Client(frame),
                         output = reader.read(), if may_read => Traffic::Remote(output),
                     }
                 } => match event {
@@ -396,6 +426,34 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn one_input_pause_per_backlog_never_blocks_full_window_or_stall_recovery() {
+        let mut queue = InputQueue::default();
+        let threshold = INPUT_QUEUE_BYTES - MAX_BINARY_BYTES;
+        let full = INPUT_QUEUE_BYTES;
+        let until = Instant::now() + INPUT_DRAIN;
+        assert_eq!(queue.pause_until(threshold, 1, None), None);
+        assert_eq!(queue.pause_until(full, 1, None), Some(until));
+        tokio::time::advance(INPUT_DRAIN / 2).await;
+        assert_eq!(queue.pause_until(threshold + 1, 1, None), Some(until));
+        tokio::time::advance(INPUT_DRAIN / 2).await;
+        assert_eq!(queue.pause_until(full, 1, None), None);
+        tokio::time::advance(INPUT_DRAIN).await;
+        assert_eq!(queue.pause_until(full, 1, None), None);
+
+        assert_eq!(queue.pause_until(threshold, 1, None), None);
+        assert!(queue.pause_until(full, 1, None).is_some());
+        assert_eq!(queue.pause_until(full, 0, None), None);
+        assert_eq!(queue.pause_until(full, 1, None), None);
+        assert_eq!(queue.pause_until(0, 1, None), None);
+        let stall = Instant::now() + INPUT_DRAIN;
+        assert_eq!(queue.pause_until(full, 1, Some(stall)), None);
+        assert_eq!(queue.pause_until(0, 1, None), None);
+        assert!(queue.pause_until(full, 1, None).is_some());
+        queue.finish();
+        assert_eq!(queue.pause_until(full, 1, None), None);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_capped_terminal_renewal_keeps_the_cutoff_without_another_early_request() {

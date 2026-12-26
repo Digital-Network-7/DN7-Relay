@@ -14,8 +14,10 @@ struct State {
     writes: AtomicUsize,
     released: AtomicUsize,
     blocked: Notify,
+    resume: Notify,
+    delivered: Mutex<Vec<Input>>,
     ending: Notify,
-    interrupted: Notify,
+    write_ended: Notify,
 }
 #[derive(Clone, Default)]
 struct Slow {
@@ -57,17 +59,19 @@ impl PtyReader for Remote {
     }
 }
 impl PtyWriter for Slow {
-    async fn write(&mut self, _: Input) -> Result<(), ErrorCode> {
+    async fn write(&mut self, item: Input) -> Result<(), ErrorCode> {
         self.state.writes.fetch_add(1, SeqCst);
-        struct Interrupted(Arc<State>);
-        impl Drop for Interrupted {
+        struct WriteGuard(Arc<State>);
+        impl Drop for WriteGuard {
             fn drop(&mut self) {
-                self.0.interrupted.notify_one();
+                self.0.write_ended.notify_one();
             }
         }
-        let _guard = Interrupted(self.state.clone());
+        let _guard = WriteGuard(self.state.clone());
         self.state.blocked.notify_one();
-        std::future::pending().await
+        self.state.resume.notified().await;
+        self.state.delivered.lock().unwrap().push(item);
+        Ok(())
     }
 }
 
@@ -134,13 +138,7 @@ async fn full_window_renews_releases_only_acknowledged_bytes_and_remains_revocab
     assert_eq!(totals.upload.confirmed, 0);
 }
 
-#[tokio::test]
-async fn stalled_target_write_is_dropped_on_revocation() {
-    let rig = Rig::with_target(Fault::None, Duration::from_secs(60), Slow::default()).await;
-    let wire = rig.ticket("stalled");
-    let (mut socket, _) = rig.open(&wire).await;
-    assert!(matches!(event(&mut socket).await, Reply::Ready(_)));
-    let state = &rig.target.state;
+async fn fill_input(socket: &mut Socket, state: &State) {
     socket
         .send(Message::binary(vec![1; MAX_BINARY_BYTES]))
         .await
@@ -152,6 +150,83 @@ async fn stalled_target_write_is_dropped_on_revocation() {
         .send(Message::binary(vec![2; MAX_BINARY_BYTES]))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn brief_input_backlog_preserves_every_byte_and_resize_in_order() {
+    let rig = Rig::with_target(Fault::None, Duration::from_secs(60), Slow::default()).await;
+    let (mut socket, _) = rig.open(&rig.ticket("paste")).await;
+    assert!(matches!(event(&mut socket).await, Reply::Ready(_)));
+    let state = &rig.target.state;
+    fill_input(&mut socket, state).await;
+    let size = TerminalSize::try_new(121, 35).unwrap();
+    let resize = terminal::encode_client(&Client::Resize(size)).unwrap();
+    socket
+        .send(Message::text(String::from_utf8(resize).unwrap()))
+        .await
+        .unwrap();
+    socket.send(Message::binary(vec![3])).await.unwrap();
+
+    // SSH has not accepted any bytes yet. Let it catch up after a short stall.
+    assert!(
+        timeout(Duration::from_millis(12), state.write_ended.notified())
+            .await
+            .is_err()
+    );
+    for _ in 0..4 {
+        state.resume.notify_one();
+        timeout(Duration::from_secs(1), state.write_ended.notified())
+            .await
+            .unwrap();
+    }
+    close(&mut socket).await;
+    let delivered = state.delivered.lock().unwrap();
+    assert!(matches!(delivered.as_slice(),
+        [Input::Data(first), Input::Data(second), Input::Resize(s), Input::Data(last)]
+        if first.as_ref() == [1; MAX_BINARY_BYTES] && second.as_ref() == [2; MAX_BINARY_BYTES]
+            && *s == size && last.as_ref() == [3]
+    ));
+    let totals = rig.books.totals().unwrap();
+    assert_eq!(totals.upload.confirmed, (2 * MAX_BINARY_BYTES + 1) as u64);
+    assert_eq!(totals.upload.unknown + totals.upload.pending, 0);
+}
+
+#[tokio::test]
+async fn blocked_input_allows_output_receipts_and_user_close() {
+    for stream in [false, true] {
+        let target = Slow {
+            stream,
+            ..Default::default()
+        };
+        let rig = Rig::with_target(Fault::None, Duration::from_secs(60), target).await;
+        let (mut socket, _) = rig.open(&rig.ticket("busy")).await;
+        assert!(matches!(event(&mut socket).await, Reply::Ready(_)));
+        let n = OUTPUT_WINDOW_BYTES as usize / MAX_BINARY_BYTES;
+        if stream {
+            for i in 0..n {
+                frame(&mut socket, i as u8, MAX_BINARY_BYTES).await;
+            }
+        }
+        fill_input(&mut socket, &rig.target.state).await;
+        if stream {
+            ack(&mut socket, 17).await;
+            frame(&mut socket, n as u8, 17).await;
+        }
+        timeout(Duration::from_secs(1), close(&mut socket))
+            .await
+            .unwrap();
+        assert_eq!(rig.target.state.writes.load(SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn stalled_target_write_is_dropped_on_revocation() {
+    let rig = Rig::with_target(Fault::None, Duration::from_secs(60), Slow::default()).await;
+    let wire = rig.ticket("stalled");
+    let (mut socket, _) = rig.open(&wire).await;
+    assert!(matches!(event(&mut socket).await, Reply::Ready(_)));
+    let state = &rig.target.state;
+    fill_input(&mut socket, state).await;
     rig.revoke(&wire).await;
     closed(&mut socket, Reason::Revoked).await;
     assert_eq!(state.writes.load(SeqCst), 1);
@@ -240,7 +315,7 @@ async fn remote_process_exit_stops_input_and_bounds_the_wait_for_channel_close()
         .unwrap();
     socket.send(Message::binary(vec![2])).await.unwrap();
     state.ending.notify_one();
-    timeout(Duration::from_secs(2), state.interrupted.notified())
+    timeout(Duration::from_secs(2), state.write_ended.notified())
         .await
         .unwrap();
     // A second notice (EOF after exit status) must not restart the grace period.
@@ -450,7 +525,7 @@ async fn a_hard_meter_stop_preempts_a_blocked_write_without_charging_unproven_by
     rig.books.hard_stop().unwrap();
     timeout(
         Duration::from_secs(1),
-        rig.target.state.interrupted.notified(),
+        rig.target.state.write_ended.notified(),
     )
     .await
     .unwrap();
