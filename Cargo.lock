@@ -568,6 +568,7 @@ dependencies = [
  "dn7-types",
  "serde",
  "thiserror",
+ "x509-parser",
 ]
 
 [[package]]
@@ -575,6 +576,7 @@ name = "dn7-protocol"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "dn7-policy",
  "dn7-types",
  "http",
  "idna",

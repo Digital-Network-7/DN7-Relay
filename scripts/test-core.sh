@@ -49,6 +49,10 @@ reject check 'versioned Core workspace'
 sed '/^exclude/s@DN7-Core-@Other-@' "$source_dir/Cargo.toml" > Cargo.toml
 reject check 'workspace exclusion'
 cp "$source_dir/Cargo.toml" .
+cp Cargo.toml initial.toml
+sed '/^dn7-policy =/s/DN7-Core-[a-f0-9]*/DN7-Core-000000000001/' initial.toml >Cargo.toml
+reject check 'dn7-policy path'
+cp initial.toml Cargo.toml
 mv core.lock missing
 reject check core.lock
 for change in 's/protocol=V1/protocol=V2/' 's/DN7-Core.git/other.git/' 's/tag=.*/tag=main/' 's/commit=.*/commit=deadbeef/'; do
