@@ -118,6 +118,7 @@ The [executable](src/main.rs) installs a process-wide Rust panic hook before sta
 | `dn7-relay --local <dir>` | Accept pinned loopback sessions after a single-boot claim, private signer checks and a successful control connection. |
 | `dn7-relay --local-files <dir>` | Serve HTTPS file requests on an independent, loopback-only instance and a separately authenticated Transfer V1 control stream. |
 | `dn7-relay --local-routes <dir>` | Accept Agent standby connections on a dedicated loopback instance with its own mTLS policy. |
+| `dn7-relay --local-networks <dir>` | Receive local network invalidations with an independent TLS identity. No traffic forwarding. |
 
 For a new node, run `--unpaired` explicitly with a directory containing a complete [node.json](src/config.rs). The process reads no keys, opens no data listener and makes no control connection. It rejects additional options. To activate a provisioned role, restart with the corresponding command. No other mode falls back to `--unpaired`.
 
@@ -144,6 +145,12 @@ The [standby configuration](src/routes/policy.rs) lives in a dedicated private d
 - The Relay renews from the original request time. The earliest of expiration, revocation, loss of control, missing pong, peer departure and drain ends the connection. A failed mandatory loss notification retires the control generation. No tickets or proofs carry over to another connection.
 
 The private admin port exposes `/livez`, `/readyz` and `/metrics`. The `dn7_standby_slots_used` gauge includes handshakes. Server owns the confirmed route state. Run `cargo test --frozen -p dn7-relay --test routes` for [process-level mTLS checks](tests/routes.rs) and `cargo test --frozen -p dn7-relay --lib routes::` for [virtual-time regressions](src/routes/tests.rs).
+
+## Private network notices
+
+The optional local receiver initiates a TLS 1.3 connection to a pinned, loopback-only Server. Use `network.json` with `control` and a `carrier` object containing `relay_id`, `instance_id` and `region`. Provision `instance.der`, `instance.key`, `control-ca.der` and `control.der` in the same private directory. Use distinct keys and a client common name of `<instance_id>.network`. Mixed directories, extra files and foreign identities are rejected.
+
+Each connection begins empty. Apply [Network V1](https://github.com/Digital-Network-7/DN7-Core/tree/2dbc524961e1a287308f1de26ff0aa3ed34e81a6c90555f4feb4d02e80b1d8cf/contracts/network/v1) revisions in order, acknowledge exact duplicates and disconnect on regression or conflict. The receiver retains at most 65,536 network revisions per connection including withdrawals. If full it closes the connection instead of discarding checks. This memory bound does not count devices. Reconnect requires replay and synchronization. The role has no membership keys, packet listener or forwarding grants. Use the [four-process exercise](https://github.com/Digital-Network-7/DN7-Agent/blob/main/tools/local/README.md#private-network-notices) for validation.
 
 ## Related projects
 

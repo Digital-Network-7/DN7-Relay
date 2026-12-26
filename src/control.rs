@@ -281,6 +281,42 @@ async fn drive_observed<S: AsyncRead + AsyncWrite + Unpin, R: Role>(
     }
 }
 
+/// Network notices use a separate message loop. They share the same exact
+/// leaf check and validated WebSocket handshake with the request roles.
+pub(crate) async fn connect_control(
+    addr: SocketAddr,
+    tls: &TlsConnector,
+    pin: Option<&rustls::pki_types::CertificateDer<'_>>,
+    path: &'static str,
+) -> Result<(
+    ws::Socket<tokio_rustls::client::TlsStream<TcpStream>>,
+    crate::tls::validity::Window,
+)> {
+    let stream = TcpStream::connect(addr).await?;
+    let stream = tls.connect(addr.ip().into(), stream).await?;
+    let [server] = stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .ok_or("control identity missing")?
+    else {
+        return Err("ambiguous control peer".into());
+    };
+    if pin.is_some_and(|leaf| leaf != server) {
+        return Err("unexpected control identity".into());
+    }
+    let (valid, _) =
+        crate::tls::validity::Window::read(server.as_ref(), crate::tls::validity::Role::Server)?;
+    let url = format!("wss://{addr}{}", path);
+    Ok((ws::control(stream, &url, path).await?, valid))
+}
+
+pub(crate) async fn reconnect(retry: &mut Duration) {
+    let jitter = Duration::from_millis(u64::from(uuid::Uuid::new_v4().as_bytes()[0]));
+    tokio::time::sleep(*retry + jitter).await;
+    *retry = (*retry * 2).min(Duration::from_secs(10));
+}
+
 pub(crate) async fn supervise<R: Role>(
     addr: SocketAddr,
     tls: TlsConnector,
@@ -290,30 +326,7 @@ pub(crate) async fn supervise<R: Role>(
 ) {
     let mut retry = Duration::from_millis(250);
     loop {
-        let open = async {
-            let stream = TcpStream::connect(addr).await?;
-            let stream = tls.connect(addr.ip().into(), stream).await?;
-            let [server] = stream
-                .get_ref()
-                .1
-                .peer_certificates()
-                .ok_or("control identity missing")?
-            else {
-                return Err("ambiguous control peer".into());
-            };
-            if pin.as_ref().is_some_and(|leaf| leaf != server) {
-                return Err("unexpected control identity".into());
-            }
-            let (valid, _) = crate::tls::validity::Window::read(
-                server.as_ref(),
-                crate::tls::validity::Role::Server,
-            )?;
-            let url = format!("wss://{addr}{}", R::PATH);
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
-                ws::control(stream, &url, R::PATH).await?,
-                valid,
-            ))
-        };
+        let open = connect_control(addr, &tls, pin.as_ref(), R::PATH);
         if let Ok(Ok((socket, valid))) = timeout(RPC_TIMEOUT, open).await {
             let connected = Instant::now();
             tokio::select! {
@@ -326,9 +339,7 @@ pub(crate) async fn supervise<R: Role>(
             }
         }
         links.send_replace(None);
-        let jitter = Duration::from_millis(u64::from(uuid::Uuid::new_v4().as_bytes()[0]));
-        tokio::time::sleep(retry + jitter).await;
-        retry = (retry * 2).min(Duration::from_secs(10));
+        reconnect(&mut retry).await;
     }
 }
 

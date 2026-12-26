@@ -134,6 +134,7 @@ pub(crate) async fn control<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
         CONTROL_PATH
             | dn7_protocol::transfer::v1::CONTROL_PATH
             | dn7_protocol::route::v1::CONTROL_PATH
+            | dn7_protocol::network::v1::CONTROL_PATH
             | dn7_protocol::metering::v1::CONTROL_PATH
     ) {
         return Err(Rejected);
@@ -183,10 +184,15 @@ async fn connect_exact<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
             .insert("origin", expected.parse().map_err(|_| Rejected)?);
     }
     let terminal = origin.is_some();
+    let mut limits = config(terminal);
+    if path == dn7_protocol::network::v1::CONTROL_PATH {
+        let max = dn7_protocol::network::v1::MAX_BYTES;
+        limits = limits.max_message_size(Some(max)).max_frame_size(Some(max));
+    }
     let upgrade = client_async_with_config(
         request,
         frames::Guard::new(io, false, terminal),
-        Some(config(terminal)),
+        Some(limits),
     );
     let (socket, response) = timeout(UPGRADE_TIMEOUT, upgrade)
         .await

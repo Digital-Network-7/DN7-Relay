@@ -63,10 +63,18 @@ pub(crate) fn from_client(
     ca: RootCertStore,
     identity: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
 ) -> Result<TlsConnector> {
+    client_versions(ca, identity, rustls::DEFAULT_VERSIONS)
+}
+
+pub(crate) fn client_versions(
+    ca: RootCertStore,
+    identity: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Result<TlsConnector> {
     let builder = ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
-    .with_safe_default_protocol_versions()?
+    .with_protocol_versions(versions)?
     .with_root_certificates(ca);
     let mut config = match identity {
         Some((leaf, secret)) => builder.with_client_auth_cert(vec![leaf], secret)?,

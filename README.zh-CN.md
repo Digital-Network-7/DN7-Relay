@@ -118,6 +118,7 @@ Ultra 为优先（第一顺序），Pro 为优先（第二顺序），Free 为�
 | `dn7-relay --local <dir>` | 领取一次性启动身份、检查独立签名器并完成控制连接后，接收已核准的本地 SSH 会话。 |
 | `dn7-relay --local-files <dir>` | 在独立回环实例上处理 HTTPS 文件请求，通过单独认证的 Transfer V1 控制连接核验授权。 |
 | `dn7-relay --local-routes <dir>` | 使用独立的回环实例和双向 TLS 信任配置接收 Agent 待命连接。 |
+| `dn7-relay --local-networks <dir>` | 以独立 TLS 身份接收本机私网失效通知，未开放流量转发。 |
 
 新节点可显式指定 `--unpaired`，并传入包含完整 [node.json](src/config.rs) 的目录。进程不读取密钥，不监听数据端口，不发起控制连接，也不接受额外参数。预配完成后，需用对应角色的命令重新启动。其他模式不会自动回退到 `--unpaired`。
 
@@ -144,6 +145,12 @@ Ultra 为优先（第一顺序），Pro 为优先（第二顺序），Free 为�
 - 每次续期从发出请求时计时。超期、撤销、控制连接断开、未按时收到匹配的 pong、对端离线或排空均结束待命。必要的断线通知发送失败时关闭本代控制连接。新连接不得沿用旧票据与挑战值。
 
 私有管理端口提供 `/livez`、`/readyz` 和 `/metrics`。`dn7_standby_slots_used` 包含握手中的连接，已确认待命状态以 Server 为准。执行 `cargo test --frozen -p dn7-relay --test routes` 可运行[进程级双向 TLS 测试](tests/routes.rs)，执行 `cargo test --frozen -p dn7-relay --lib routes::` 可运行[虚拟时钟回归](src/routes/tests.rs)。
+
+## 私网通知
+
+可选的本机接收程序主动连接固定的 Server 回环地址，使用 TLS 1.3。配置文件 `network.json` 含 `control` 和 `carrier`，后者包含 `relay_id`、`instance_id` 和 `region`。同一私有目录只放配置和 `instance.der`、`instance.key`、`control-ca.der`、`control.der`。各角色使用独立密钥，客户端证书通用名为 `<instance_id>.network`。混用目录、多余文件及身份不符均会被拒绝。
+
+每次连接从空状态开始，按[私网控制 V1](https://github.com/Digital-Network-7/DN7-Core/blob/2dbc524961e1a287308f1de26ff0aa3ed34e81a6c90555f4feb4d02e80b1d8cf/contracts/network/v1/README.zh-CN.md) 逐网应用新版本。相同版本和内容可重复回执，倒退或冲突时断开。每连接最多留存 65,536 个私网的版本记录，含撤销标记。容量用尽时中断连接，避免丢失已有记录。该内存边界与设备数无关。重连时须重新同步。本角色没有成员密钥、数据监听或转发授权。可运行[四进程联调](https://github.com/Digital-Network-7/DN7-Agent/blob/main/tools/local/README.zh-CN.md#私网通知)验证。
 
 ## 相关项目
 

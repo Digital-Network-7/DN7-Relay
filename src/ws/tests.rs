@@ -270,3 +270,21 @@ async fn client_rejects_invalid_wss_targets_before_sending_any_request() {
         assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn network_handshake_enforces_its_own_smaller_frame_limit() {
+    use dn7_protocol::network::v1::{CONTROL_PATH, MAX_BYTES};
+    let (a, b) = duplex(2048);
+    let url = format!("wss://server.invalid{CONTROL_PATH}");
+    let n = u16::try_from(MAX_BYTES + 1).unwrap().to_be_bytes();
+    let header = [0x81, 126, n[0], n[1]];
+    let (link, _peer) = tokio::join!(control(a, &url, CONTROL_PATH), reply(b, "", &header));
+    assert!(
+        link.unwrap()
+            .next()
+            .now_or_never()
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+}
