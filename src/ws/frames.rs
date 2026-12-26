@@ -13,7 +13,7 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::protocol::frame::coding::{Control, Data, OpCode};
 
-const MAX_UPGRADE_BYTES: usize = 8192;
+use dn7_protocol::handshake::MAX_UPGRADE_BYTES;
 const MAX_FRAGMENTS: usize = 64;
 const MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
 

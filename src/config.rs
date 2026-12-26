@@ -4,37 +4,13 @@ use dn7_protocol::types::RelayId;
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::Path};
 
-// Serde's struct visitor can also accept positional sequences. Require
-// objects at every configuration boundary, preserving duplicate keys for
-// the original typed deserializer to reject.
+#[cfg(unix)]
+pub(crate) use dn7_protocol::strict::{objects, optional_object as optional};
+
 pub(crate) fn object<'a, T: Deserialize<'a>>(raw: &'a [u8]) -> Result<T> {
-    if !raw.trim_ascii_start().starts_with(b"{") {
-        return Err("expected a configuration object".into());
-    }
-    Ok(serde_json::from_slice(raw)?)
+    Ok(dn7_protocol::strict::from_slice(raw)?)
 }
-#[cfg(unix)]
-pub(crate) fn objects<'de, D, T>(d: D) -> std::result::Result<Vec<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    let rows = Vec::<&'de serde_json::value::RawValue>::deserialize(d)?;
-    rows.into_iter()
-        .map(|row| object(row.get().as_bytes()).map_err(serde::de::Error::custom))
-        .collect()
-}
-#[cfg(unix)]
-pub(crate) fn optional<'de, D, T>(d: D) -> std::result::Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    let value = <&'de serde_json::value::RawValue>::deserialize(d)?;
-    object(value.get().as_bytes())
-        .map(Some)
-        .map_err(serde::de::Error::custom)
-}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -93,13 +69,24 @@ impl Settings {
 
     /// A deployment authorizes an exact endpoint, not a suffix or redirect.
     pub fn permits(&self, url: &str) -> bool {
-        url == format!("wss://{}/ws/v1/terminal", self.terminal)
+        url == format!(
+            "wss://{}{}",
+            self.terminal,
+            dn7_protocol::handshake::TERMINAL_PATH
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn duplicate_keys_in_nested_maps_cannot_be_silently_replaced() {
+        let raw = br#"{"items":[{"name":1,"\u006eame":2}]}"#;
+        assert!(object::<serde_json::Value>(raw).is_err());
+        assert!(object::<serde_json::Value>(br#"{"items":[{"name":1},{"name":2}]}"#).is_ok());
+    }
+
     fn valid() -> Settings {
         serde_json::from_str(r#"{"relay_id":"79cf8a56-fc36-4583-9b19-09296e9ac863","web_origin":"https://web.example.invalid","terminal":"127.0.0.1:7443","control":"127.0.0.1:8443","admin":"127.0.0.1:9090","max_sessions":32}"#).unwrap()
     }

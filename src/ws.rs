@@ -1,7 +1,7 @@
 //! WebSocket upgrades over pre-authenticated TLS transports.
 mod frames;
 
-use base64::{Engine, engine::general_purpose::STANDARD};
+use dn7_protocol::handshake::{self, PREFLIGHT_PATH, Peer};
 use dn7_protocol::v1::{MAX_BINARY_BYTES, MAX_JSON_BYTES};
 use http::{HeaderMap, StatusCode};
 use tokio::{
@@ -17,8 +17,7 @@ use tokio_tungstenite::{
     },
 };
 
-pub const TERMINAL_PATH: &str = "/ws/v1/terminal";
-pub const CONTROL_PATH: &str = "/relay/v1/control";
+pub use dn7_protocol::handshake::{CONTROL_PATH, TERMINAL_PATH};
 const UPGRADE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub type Socket<S> = WebSocketStream<frames::Guard<S>>;
@@ -55,41 +54,12 @@ fn single(headers: &HeaderMap, name: &str) -> bool {
 }
 
 fn valid(request: &Request, host: &str, path: &str, origin: Option<&str>) -> bool {
-    let h = request.headers();
-    let uri = request.uri();
-    uri.scheme().is_none()
-        && uri.authority().is_none()
-        && uri.query().is_none()
-        && (origin.is_some() || !h.contains_key("sec-websocket-extensions"))
-        && uri.path() == path
-        && h.get_all("host")
-            .iter()
-            .map(|v| v.as_bytes())
-            .eq([host.as_bytes()])
-        && h.get_all("origin")
-            .iter()
-            .map(|v| v.as_bytes())
-            .eq(origin.map(str::as_bytes))
-        && [
-            "connection",
-            "upgrade",
-            "sec-websocket-key",
-            "sec-websocket-version",
-        ]
-        .iter()
-        .all(|name| single(h, name))
-        && STANDARD.decode_slice(&h["sec-websocket-key"], &mut [0; 16]) == Ok(16)
-        && [
-            "authorization",
-            "proxy-authorization",
-            "cookie",
-            "idempotency-key",
-            "content-length",
-            "transfer-encoding",
-            "sec-websocket-protocol",
-        ]
-        .iter()
-        .all(|name| !h.contains_key(*name))
+    handshake::valid(
+        request,
+        host,
+        path,
+        origin.map_or(Peer::Machine, Peer::Browser),
+    )
 }
 
 /// A browser must match the exact Origin. The mTLS control channel has no Origin.
@@ -176,9 +146,9 @@ pub(crate) async fn preflight<S: AsyncRead + AsyncWrite + Send + Unpin + 'static
 ) -> Result<Socket<S>, Rejected> {
     connect_exact(
         io,
-        "wss://api.dn7.cn/relay/v1/preflight",
+        &format!("wss://api.dn7.cn{PREFLIGHT_PATH}"),
         None,
-        "/relay/v1/preflight",
+        PREFLIGHT_PATH,
     )
     .await
 }
