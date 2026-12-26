@@ -10,8 +10,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Notify, broadcast, mpsc, oneshot},
-    time::{Instant, sleep_until},
+    sync::{Notify, broadcast, mpsc},
+    time::{Instant, sleep_until, timeout},
 };
 use wire::{AllocationId, Body, Control, Scope};
 
@@ -329,7 +329,13 @@ impl Controller {
                         entry.unused = Some(Box::new(g));
                         return Ok(());
                     };
-                    entry.active = Some(Account::new(&self.pool, g.allocation, lease)?)
+                    // The node deadline may have passed during the RPC.
+                    // This grant still needs an exact zero-byte settlement.
+                    let Some(account) = Account::new(&self.pool, &g.allocation, lease)? else {
+                        entry.unused = Some(Box::new(g));
+                        return Ok(());
+                    };
+                    entry.active = Some(account);
                 }
                 let a = entry.active()?;
                 if stopped {
@@ -345,10 +351,37 @@ impl Controller {
         Ok(())
     }
 
-    pub(super) async fn run(mut self, mut shutdown: oneshot::Receiver<()>) -> Result<()> {
+    pub(super) async fn run(self, work: impl Future<Output = Result<()>>) -> Result<()> {
+        let budget = self.pool.clone();
+        let meter = self.drive();
+        tokio::pin!(meter);
+        // Drop the business service on expiry. Only this authenticated
+        // meter may continue, with the same bound as an ordinary shutdown.
+        let finished = tokio::select! {
+            biased;
+            _=budget.expired()=>Err("node budget expired".into()),
+            result=&mut meter=>{result?;return Err("meter stopped early".into())},
+            result=work=>result,
+        };
+        budget.hard_stop()?;
+        timeout(super::RPC_TIMEOUT * 2, meter).await??;
+        finished
+    }
+
+    async fn drive(mut self) -> Result<()> {
         let mut calls = FuturesUnordered::new();
         let mut closing = false;
         loop {
+            if !closing && !self.pool.permits_active() {
+                closing = true;
+                self.jobs.close();
+                for entry in self.accounts.values_mut() {
+                    entry.wait.clear();
+                    if let Some(account) = &entry.active {
+                        account.lease.stop();
+                    }
+                }
+            }
             let now = Instant::now();
             let mut at = now + Duration::from_secs(60);
             self.accounts.retain(|_, e| {
@@ -399,18 +432,13 @@ impl Controller {
             tokio::select! {
                 biased;
                 _=self.link.closed()=>return Err("meter lost".into()),
-                _=self.pool.expired()=>return Err("node budget expired".into()),
-                _=&mut shutdown,if !closing=>{
-                    closing=true;
-                    self.jobs.close();
-                    for entry in self.accounts.values_mut(){entry.wait.clear()}
-                }
+                _=self.pool.expired(),if !closing=>(),
                 event=self.events.recv()=>self.stop(event?)?,
                 Some(reply)=calls.next(),if !calls.is_empty()=>self.complete(reply?)?,
                 _=self.signal.notified()=>(),
                 _=sleep_until(at)=>(),
                 received=self.jobs.recv(),if !closing=>{
-                    let Some(intent)=received else{closing=true;continue};
+                    let Some(intent)=received else{self.pool.hard_stop()?;continue};
                     self.queue(intent)
                 }
             }

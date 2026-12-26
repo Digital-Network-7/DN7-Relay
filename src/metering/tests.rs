@@ -98,7 +98,7 @@ impl Lab {
             driver::Controller::new(link, grant.scope.control(), events, pool);
         controller.clock = now;
         let (close, rx) = oneshot::channel();
-        let task = tokio::spawn(controller.run(rx));
+        let task = tokio::spawn(controller.run(async move { Ok(rx.await?) }));
         Self {
             io,
             books,
@@ -358,7 +358,9 @@ async fn a_racing_correction_aborts_sealing_for_every_task_on_the_share() {
     let grant = fixture();
     let pool = Lab::pool(&grant);
     let lease = Lease::new(&grant, Instant::now(), now).unwrap();
-    let mut account = account::Account::new(&pool, grant, lease).unwrap();
+    let mut account = account::Account::new(&pool, &grant, lease)
+        .unwrap()
+        .unwrap();
     let mut receipts = std::collections::HashMap::new();
     for _ in 0..2 {
         let (send, rx) = oneshot::channel();
@@ -559,6 +561,117 @@ async fn renewal_keeps_the_old_balance_and_reporting_sequence() {
     assert_eq!((last.up.get(), last.down.get(), last.high.get()), (7, 6, 7));
     assert_eq!(lab.returned().await.unused_high.get(), 0);
     lab.end().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn node_expiry_stops_forwarding_before_the_final_report_and_return() {
+    let mut lab = Lab::start().await;
+    let task = lab.open(Kind::Terminal).await;
+    write(&task, Side::Upload, 3, true).await;
+    let mut queued = task
+        .schedule(Side::Download, Traffic::File, 4)
+        .await
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(1);
+    lab.books.drain_at(until).unwrap();
+    advance(Duration::from_secs(1)).await;
+    yield_now().await;
+    assert!(!lab.books.admits());
+    assert!(queued.start().is_err());
+    assert!(task.schedule(Side::Upload, Traffic::File, 1).await.is_err());
+    assert!(lab.close.is_closed(), "business future was not dropped");
+    assert!(!lab.task.is_finished(), "dropped the unreported ledger");
+    drop(queued);
+    drop(task);
+    let report = lab.report().await;
+    assert!(report.final_report);
+    assert_eq!((report.up.get(), report.unknown_down.get()), (3, 0));
+    let returned = lab.returned().await;
+    assert_eq!((returned.high.get(), returned.unused_high.get()), (3, 4));
+    assert!(lab.task.await.unwrap().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn node_expiry_reconciles_late_grants_on_new_and_existing_shares() {
+    let mut lab = Lab::start().await;
+    let owner = lab.open(Kind::Terminal).await;
+    write(&owner, Side::Upload, 2, true).await;
+    let (joined, first) = lab.begin(Kind::Upload).await;
+    let prior = lab.grant.clone();
+    lab.grant.budget_ref = "other".into();
+    lab.grant.scope.allocation_id = fresh().into();
+    let (new, second) = lab.begin(Kind::Download).await;
+    lab.books.hard_stop().unwrap();
+    yield_now().await;
+    assert!(!lab.task.is_finished(), "lost both pending grants");
+
+    lab.issue(second).await;
+    assert!(new.await.unwrap().is_err());
+    assert_eq!(lab.report().await.down.get(), 0);
+    let returned = lab.returned().await;
+    assert_eq!(returned.scope, lab.grant.scope);
+    assert_eq!((returned.task_count, returned.unused_high.get()), (1, 7));
+
+    lab.grant = prior;
+    lab.issue(first).await;
+    assert!(joined.await.unwrap().is_err());
+    assert_eq!(lab.report().await.up.get(), 0);
+    drop(owner);
+    assert_eq!(lab.report().await.up.get(), 2);
+    let returned = lab.returned().await;
+    assert_eq!(returned.scope, lab.grant.scope);
+    assert_eq!((returned.task_count, returned.unused_high.get()), (2, 5));
+    assert!(lab.task.await.unwrap().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn node_expiry_keeps_a_correction_that_arrives_during_the_final_rpc() {
+    let mut lab = Lab::start().await;
+    let task = lab.open(Kind::Upload).await;
+    let mut write = task.schedule(Side::Upload, Traffic::File, 5).await.unwrap();
+    let receipt = write.start().unwrap();
+    drop(write);
+    drop(task);
+    let q = next(&mut lab.io).await;
+    let Body::Report(before) = q.body else {
+        panic!("missing final report")
+    };
+    assert_eq!(before.unknown_up.get(), 5);
+    lab.books.hard_stop().unwrap();
+    yield_now().await;
+    assert!(
+        receipt
+            .reconcile(usage::Proof {
+                confirmed: 3,
+                unknown: 0
+            })
+            .unwrap()
+    );
+    send(&mut lab.io, q.request_id, Body::Recorded(before)).await;
+    let finalised = lab.report().await;
+    assert!(finalised.change_from(Some(&before)).is_ok());
+    assert_eq!((finalised.up.get(), finalised.unknown_up.get()), (3, 0));
+    assert_eq!(lab.returned().await.unused_high.get(), 4);
+    assert!(lab.task.await.unwrap().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn node_expiry_bounds_unfinished_writes_without_refunding_them() {
+    let mut lab = Lab::start().await;
+    let task = lab.open(Kind::Upload).await;
+    let mut write = task.schedule(Side::Upload, Traffic::File, 4).await.unwrap();
+    write.start().unwrap();
+    drop(task);
+    lab.books.hard_stop().unwrap();
+    let start = Instant::now();
+    yield_now().await;
+    advance(RPC_TIMEOUT).await;
+    assert!(!lab.task.is_finished(), "abandoned a pending write early");
+    let result = timeout(RPC_TIMEOUT * 2, lab.task).await.unwrap().unwrap();
+    assert!(result.is_err());
+    assert_eq!(start.elapsed(), RPC_TIMEOUT * 2);
+    drop(write);
+    assert_eq!(lab.books.totals().unwrap().upload.unknown, 4);
 }
 
 #[tokio::test(start_paused = true)]

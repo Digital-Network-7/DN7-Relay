@@ -86,7 +86,7 @@ fn renewal(deadline: Instant) -> Instant {
     }
 }
 impl Account {
-    pub(super) fn new(pool: &LocalBooks, grant: Allocation, lease: Lease) -> Result<Self> {
+    pub(super) fn new(pool: &LocalBooks, grant: &Allocation, lease: Lease) -> Result<Option<Self>> {
         let renew_at = renewal(lease.until().ok_or("inactive lease")?);
         let share = Share {
             allocation: *grant.scope.allocation_id.value().as_uuid(),
@@ -99,16 +99,18 @@ impl Account {
                 .map(|v| Rate::new(v.bps.into(), v.burst_bytes.get()))
                 .transpose()?,
         };
-        let ledger = pool.bind(&grant.budget_ref, share)?;
-        Ok(Self {
-            grant,
+        let Some(ledger) = pool.bind(&grant.budget_ref, share)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            grant: grant.clone(),
             ledger,
             lease,
             tasks: HashMap::new(),
             count: 0,
             renew_at,
             idle: Instant::now(),
-        })
+        }))
     }
     pub(super) fn update(&mut self, grant: Allocation, sent: Instant, renew: bool) -> Result<()> {
         if !self.grant.same_share(&grant) {

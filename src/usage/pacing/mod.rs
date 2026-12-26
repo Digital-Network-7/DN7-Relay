@@ -260,10 +260,14 @@ impl LocalBooks {
         });
         Ok(out)
     }
-    pub(crate) fn bind(&self, reference: &str, share: Share) -> Result<Ledger> {
+    // A closed gate can race a valid grant. Signal that case separately
+    // so the meter can close the unused grant without creating a ledger.
+    pub(crate) fn bind(&self, reference: &str, share: Share) -> Result<Option<Ledger>> {
         let mut registry = self.accounts.lock().map_err(|_| Error::Unavailable)?;
         let pacer = self.pacer.as_ref().ok_or(Error::State)?;
-        pacer.gate.check()?;
+        if pacer.gate.check().is_err() {
+            return Ok(None);
+        }
         if registry.current.len() >= 1024
             || registry.current.contains_key(reference)
             || self.online.is_some()
@@ -284,7 +288,7 @@ impl LocalBooks {
             Instant::now(),
         )?;
         registry.current.insert(reference.into(), ledger.clone());
-        Ok(ledger)
+        Ok(Some(ledger))
     }
     pub(crate) fn retire(&self, reference: &str, expected: Uuid) -> Result<()> {
         let mut registry = self.accounts.lock().map_err(|_| Error::Unavailable)?;

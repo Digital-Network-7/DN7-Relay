@@ -34,19 +34,7 @@ impl Config {
             };
             let pool = LocalBooks::managed(*control.instance_id.value().as_uuid(), self.node)?;
             let (controller, books) = driver::Controller::new(link, control, events, pool);
-            let (end, shutdown) = oneshot::channel();
-            let run = controller.run(shutdown);
-            tokio::pin!(run);
-            let finished = tokio::select! {
-                biased;
-                result=&mut run=>{result?;return Err("meter stopped early".into())},
-                result=work(books)=>result
-            };
-            // Business owners have stopped. Bound only the last reports and
-            // releases here. A timeout cannot silently refund unused credit.
-            let _ = end.send(());
-            timeout(RPC_TIMEOUT * 2, run).await??;
-            finished
+            controller.run(work(books)).await
         };
         tokio::select! {
             biased;
