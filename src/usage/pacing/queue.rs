@@ -3,6 +3,7 @@
 //! timer task per node and no grant can be issued on a forgotten background job.
 use super::rate::Bucket;
 use super::*;
+use dn7_policy::bandwidth::{Class, Pools, TURNS as ORDER};
 use std::collections::VecDeque;
 use tokio::time::sleep_until;
 
@@ -14,17 +15,20 @@ const SHORT: usize = 1024;
 const BATCH: u64 = 4 * 1024;
 const MAX_BATCH_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
 const LIMIT: usize = 1024;
-// First, second and third priority each get a turn. Additional turns for
-// higher priorities never prevent lower-priority accounts from making progress.
-const ORDER: [u8; 7] = [1, 2, 3, 1, 2, 1, 1];
+// Provisional local classifier. Fragmentation into small SSH frames cannot
+// multiply interactive bandwidth across directions or simultaneous sessions.
+// Sustained excess joins the same bulk queue as file and private network data.
+const SHORT_BPS: u64 = 64 * 1024 * 8;
+const INTERACTIVE: usize = 0;
+const BULK: usize = 1;
 
 struct Account {
     ledger: Ledger,
     rate: Bucket,
     low: Option<Bucket>,
     priority: u8,
-    served: u64,
-    previous_short: bool,
+    served: [u64; 2],
+    short: Bucket,
 }
 struct Bid {
     id: u64,
@@ -38,35 +42,43 @@ struct Bid {
 }
 
 struct Plan {
-    // Earliest eligibility, weighted lane, account rotation, interactive
-    // opportunity and finally task order. Never prioritize by connection count.
-    order: (Instant, usize, u64, bool, u64),
+    // Alternate classes when both are eligible. Each has its own weighted
+    // priority and account rotation, independent of connection counts.
+    order: (Instant, bool, usize, u64, u64),
+    class: usize,
     n: u64,
     high: bool,
     index: usize,
 }
 
 pub(super) struct Engine {
-    node: Bucket,
+    node: [Bucket; 2],
     pub(super) remaining: u64,
     accounts: HashMap<Uuid, Account>,
     queue: VecDeque<Bid>,
     next: u64,
-    cursor: usize,
+    cursor: [usize; 2],
+    preferred: usize,
     served: u64,
 }
 
 impl Engine {
-    pub(super) fn new(node: Node, now: Instant) -> Self {
-        Self {
-            node: Bucket::full(node.rate, now),
+    pub(super) fn new(node: Node, now: Instant) -> Result<Self> {
+        let bps = Pools::split(node.rate.bps());
+        let burst = Pools::split(node.rate.burst_bytes());
+        let lane = |class| {
+            Rate::new(bps.limit(class), burst.limit(class)).map(|rate| Bucket::full(rate, now))
+        };
+        Ok(Self {
+            node: [lane(Class::Interactive)?, lane(Class::Bulk)?],
             remaining: node.forwarding_bytes,
             accounts: HashMap::new(),
             queue: VecDeque::new(),
             next: 1,
-            cursor: 0,
+            cursor: [0, 0],
+            preferred: INTERACTIVE,
             served: 0,
-        }
+        })
     }
     pub(super) fn add(&mut self, share: Share, ledger: Ledger, now: Instant) -> Result<()> {
         if self.accounts.contains_key(&share.allocation) {
@@ -79,8 +91,8 @@ impl Engine {
                 rate: Bucket::full(share.rate, now),
                 low: share.overage.map(|rate| Bucket::full(rate, now)),
                 priority: share.priority,
-                served: 0,
-                previous_short: false,
+                served: [0, 0],
+                short: Bucket::full(Rate::quarter_second(SHORT_BPS)?, now),
             },
         );
         Ok(())
@@ -127,10 +139,19 @@ impl Engine {
         if self.remaining == 0 {
             return Err(Error::Capacity);
         }
-        let node_available = self.node.available(now)?.min(self.remaining);
+        let available_by_class = [
+            self.node[INTERACTIVE].available(now)?,
+            self.node[BULK].available(now)?,
+        ];
         let mut best: Option<Plan> = None;
         for (index, bid) in self.queue.iter().enumerate() {
             let account = self.accounts.get_mut(&bid.account).ok_or(Error::State)?;
+            let class = if bid.short && account.short.available(now)? >= bid.bytes {
+                INTERACTIVE
+            } else {
+                BULK
+            };
+            let node_available = available_by_class[class].min(self.remaining);
             let allowance = account.ledger.available_high_speed()?;
             let high = allowance > 0;
             let requested = if high {
@@ -139,7 +160,7 @@ impl Engine {
                 bid.bytes
             };
             let requested = requested.min(self.remaining);
-            let batch = if !bid.short && now < bid.batch_until {
+            let batch = if class == BULK && now < bid.batch_until {
                 requested.min(BATCH)
             } else {
                 1
@@ -154,7 +175,7 @@ impl Engine {
                 }
             };
             let mut n = requested.min(node_available);
-            let mut at = ready_at(&self.node, node_available);
+            let mut at = ready_at(&self.node[class], node_available);
             let available = account.rate.available(now)?;
             at = at.max(ready_at(&account.rate, available));
             n = n.min(available);
@@ -171,18 +192,19 @@ impl Engine {
                 }
             }
             let turn = (0..ORDER.len())
-                .find(|i| ORDER[(self.cursor + i) % ORDER.len()] == account.priority)
+                .find(|i| ORDER[(self.cursor[class] + i) % ORDER.len()] == account.priority)
                 .ok_or(Error::State)?;
             let order = (
                 at,
+                class != self.preferred,
                 turn,
-                account.served,
-                account.previous_short || !bid.short,
+                account.served[class],
                 bid.id,
             );
             if best.as_ref().is_none_or(|current| order < current.order) {
                 best = Some(Plan {
                     order,
+                    class,
                     n,
                     high,
                     index,
@@ -215,16 +237,23 @@ impl Engine {
         // never calls back into the queue. No bucket is spent on a failed
         // reservation or on a waiting task that was revoked.
         let reservation = writer.reserve(bid.direction, plan.n as usize, plan.high)?;
-        self.node.consume(plan.n)?;
+        self.node[plan.class].consume(plan.n)?;
+        if plan.class == INTERACTIVE {
+            account.short.consume(plan.n)?;
+        }
         self.remaining -= plan.n;
         account.rate.consume(plan.n)?;
         if !plan.high {
             account.low.as_mut().ok_or(Error::State)?.consume(plan.n)?
         }
-        account.previous_short = bid.short;
-        account.served = next;
+        self.preferred = if plan.class == INTERACTIVE {
+            BULK
+        } else {
+            INTERACTIVE
+        };
+        account.served[plan.class] = next;
         self.served = next;
-        self.cursor = (self.cursor + plan.order.1 + 1) % ORDER.len();
+        self.cursor[plan.class] = (self.cursor[plan.class] + plan.order.2 + 1) % ORDER.len();
         self.queue.remove(plan.index);
         self.signal();
         Ok(Step::Grant(reservation))

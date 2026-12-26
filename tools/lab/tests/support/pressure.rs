@@ -327,7 +327,9 @@ fn metered(instance: Uuid, rate: u64, ceiling: u64) -> dn7_relay::usage::LocalBo
     };
     let rate = Rate::quarter_second(rate).unwrap();
     let node = Node {
-        rate,
+        // Keep the one-byte pressure at the per-account bucket shared by
+        // all sessions. Physical interactive and bulk pools are independent.
+        rate: Rate::quarter_second(30_000_000).unwrap(),
         expires: tokio::time::Instant::now() + Duration::from_secs(90),
         forwarding_bytes: ceiling,
     };

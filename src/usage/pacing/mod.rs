@@ -23,6 +23,8 @@ pub use rate::Rate;
 pub enum Traffic {
     Terminal,
     File,
+    /// Opaque traffic carried by an independently authorized network.
+    PrivateNetwork,
 }
 
 /// A single account can have many tasks. Each direction debits the same
@@ -38,6 +40,7 @@ pub struct Share {
     pub overage: Option<Rate>,
 }
 
+/// Rate is the assigned gross node share including the 5% host reserve.
 /// Forwarding credit in logical bytes. It must already include a conservative
 /// conversion from the physical budget and all unrelated reservations.
 #[derive(Debug, Clone, Copy)]
@@ -169,7 +172,7 @@ impl LocalBooks {
             return Err(Error::Capacity);
         }
         let mut accounts = HashMap::new();
-        let mut engine = Engine::new(node, now);
+        let mut engine = Engine::new(node, now)?;
         for (key, share) in shares {
             if accounts.len() >= 1024
                 || key.is_empty()
@@ -253,7 +256,7 @@ impl LocalBooks {
         let mut out = Self::new(instance)?;
         out.pacer = Some(Pacer {
             gate: Gate::new(node.expires),
-            inner: Arc::new(Mutex::new(Engine::new(node, now))),
+            inner: Arc::new(Mutex::new(Engine::new(node, now)?)),
         });
         Ok(out)
     }

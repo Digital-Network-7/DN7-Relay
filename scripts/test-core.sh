@@ -21,6 +21,7 @@ base=$(sed -n 's/^commit=//p' core.lock)
 transfer=$(sed -n 's/^transfer_commit=//p' core.lock)
 route=$(sed -n 's/^route_commit=//p' core.lock)
 meter=$(sed -n 's/^metering_commit=//p' core.lock)
+policy=$(sed -n 's/^policy_commit=//p' core.lock)
 git init --quiet --bare --object-format=sha256 mirror
 git -C mirror fetch --quiet --no-tags "file://$source_dir/$core" "$ref:$ref" refs/remotes/origin/main:refs/heads/main
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$PWD/mirror.insteadOf" GIT_CONFIG_VALUE_0="$repo"
@@ -71,6 +72,9 @@ sed 's/^metering_protocol=.*/metering_protocol=V2/' "$source_dir/core.lock" >cor
 reject check core.lock
 cp "$source_dir/core.lock" .
 
+sed "s/^policy_commit=.*/policy_commit=$meter/" "$source_dir/core.lock" >core.lock
+reject check 'missing policy library'
+cp "$source_dir/core.lock" .
 printf 'local edits\n' >>"$core/README.md"
 reject check 'dirty Core'
 reject prepare 'dirty Core'
@@ -93,7 +97,7 @@ git -C "$core" checkout --quiet --detach "$wrong"
 reject prepare 'HEAD differs'
 [ "$(git -C "$core" rev-parse HEAD)" = "$wrong" ]
 git -C mirror fetch --quiet --no-tags "file://$PWD/$core" HEAD
-git -C "$core" checkout --quiet --detach "$meter"
+git -C "$core" checkout --quiet --detach "$policy"
 sed "s/^metering_commit=.*/metering_commit=$wrong/" "$source_dir/core.lock" >core.lock
 reject check 'descend from the route baseline'
 sed "s/^route_commit=.*/route_commit=$wrong/" "$source_dir/core.lock" >core.lock

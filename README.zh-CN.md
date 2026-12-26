@@ -23,7 +23,7 @@ sh scripts/core.sh prepare
 cargo fetch --locked
 ```
 
-[core.lock](core.lock) 固定终端基线 [DN7 Core v0.1.0-rc.1](https://github.com/Digital-Network-7/DN7-Core/tree/v0.1.0-rc.1)、[待命路由 V1 的提交](https://github.com/Digital-Network-7/DN7-Core/blob/da2a7755dfe41e9ff8b3ecaaab4f2d6018ce80e47526023ae3501bd47d46d83e/contracts/route/v1/README.zh-CN.md)和[文件协议 V1 的提交](https://github.com/Digital-Network-7/DN7-Core/tree/70b8294ea89e2c4a35fc8a59418c45137d1853a23de4388cb607bcbdf5c533e9)。`prepare` 核对标注标签、完整 SHA-256 提交号和 main 历史，确认终端协议和公共类型保持不变。还会验证[用量协议 V1](https://github.com/Digital-Network-7/DN7-Core/blob/b490690921df0f281dbf497d047885e68602767a8d055fadb4de848289702057/contracts/metering/v1/README.zh-CN.md) 所在提交没有更改已锁定的文件、Agent 和待命路由定义。只在 `.deps/DN7-Core-b490690921df` 不存在时创建检出，保留原有依赖。Cargo 使用带版本号的本地路径，两个包的编译期样例也使用同一个已验证目录。单靠 [Cargo.lock](Cargo.lock) 无法核验这份代码的提交号。
+[core.lock](core.lock) 固定终端基线 [DN7 Core v0.1.0-rc.1](https://github.com/Digital-Network-7/DN7-Core/tree/v0.1.0-rc.1)、[待命路由 V1 的提交](https://github.com/Digital-Network-7/DN7-Core/blob/da2a7755dfe41e9ff8b3ecaaab4f2d6018ce80e47526023ae3501bd47d46d83e/contracts/route/v1/README.zh-CN.md)和[文件协议 V1 的提交](https://github.com/Digital-Network-7/DN7-Core/tree/70b8294ea89e2c4a35fc8a59418c45137d1853a23de4388cb607bcbdf5c533e9)。`prepare` 核对标注标签、完整 SHA-256 提交号和 main 历史，确认终端协议和公共类型保持不变。还会验证[用量协议 V1](https://github.com/Digital-Network-7/DN7-Core/blob/b490690921df0f281dbf497d047885e68602767a8d055fadb4de848289702057/contracts/metering/v1/README.zh-CN.md) 所在提交没有更改已锁定的文件、Agent 和待命路由定义。[共享调度规则](https://github.com/Digital-Network-7/DN7-Core/tree/a751c4a94871915c9d639d69bc23618ad7f1b09343d510e26dd008e0fc02ce17/crates/dn7-policy)的提交单独锁定。只在 `.deps/DN7-Core-a751c4a94871` 不存在时创建检出，保留原有依赖。Cargo 使用带版本号的本地路径，两个包的编译期样例也使用同一个已验证目录。单靠 [Cargo.lock](Cargo.lock) 无法核验这份代码的提交号。
 
 工具链与依赖缓存完成后，可离线执行以下检查。多进程测试需要有权限监听和连接本机回环端口。
 
@@ -69,7 +69,11 @@ cargo test --frozen -p dn7-relay-lab --test processes
 
 [调度器](src/usage/pacing/mod.rs)支持显式预分配的份额。每份绑定一个账户引用和账期，含速率、突发、顺位、高速字节余额和可选的超额速率。上下行共用同一令牌桶，每次放行还受节点独立转发许可限制。速率按比特每秒计，突发按字节计，上限为获准速率 250 毫秒的传输量。给其他实例或角色分配份额之前，授权方须先拆分这些预算。
 
-Ultra 为优先（第一顺序），Pro 为优先（第二顺序），Free 为常规（第三顺序）。三个队列都有可调度任务时，Relay 按 4∶2∶1 轮转。同档先轮到不同账户，再在账户内选择任务。终端短消息获得一次优先机会后，下次按排队先后服务。单次最多 16 KiB，遇到剩余额度、降速边界或可用令牌不足则拆分。批量写入遇到少量补充令牌时，可在首次排队后的 10 毫秒内等待最多 4 KiB，目标受请求长度、剩余额度和桶大小限制。终端短消息仍可立即使用已积累的令牌。等待本身不预占额度。关闭任务会取消排队请求。硬停会阻止后续写入。节点已发的许可即使取消也不再发放，账户用量只计已确认载荷。
+节点总带宽和突发量均按大流量 70%、交互 25%、节点自用 5% 分配，取整余量留给节点。200 Mbps 节点分别为 140、50、10 Mbps，30 Mbps 节点分别为 21、7.5、1.5 Mbps。每个实例只能使用划给它的总份额，不得为多个实例重复配置全节点额度。配置至少需要 4 字节的节点突发量。大流量预算耗尽后，合格任务继续排队。
+
+文件和已获独立授权的私网流量使用大流量预算。此处只实现调度分类，未开放私网转发。本地联调把不超过 1 KiB 的终端请求视为交互候选，每个账号合计最多 64 KiB/s、瞬时突发 16 KiB，超出后使用大流量预算。分类阈值仍需实机压测，两类共用同一账户的上下行速率和余额。
+
+Ultra 为优先（第一顺序），Pro 为优先（第二顺序），Free 为常规（第三顺序）。三个队列都有可调度任务时，Relay 按 4∶2∶1 轮转。同档先轮到不同账户，再在账户内选择任务。两类都有合格任务时交替放行，各自维护独立的会员轮转位置。单次最多 16 KiB，遇到剩余额度、降速边界或可用令牌不足则拆分。批量写入遇到少量补充令牌时，可在首次排队后的 10 毫秒内等待最多 4 KiB，目标受请求长度、剩余额度和桶大小限制。终端短消息仍可立即使用已积累的令牌。等待本身不预占额度。关闭任务会取消排队请求。硬停会阻止后续写入。节点已发的许可即使取消也不再发放，账户用量只计已确认载荷。
 
 执行 `cargo test --frozen --test pacing` 可运行[联合限速和取消回归](tests/pacing.rs)。1 Mbps 和仅剩 4 KiB 高速量属于测试条件。这些模拟不代表运营商计费，也不会开通付费权益。
 

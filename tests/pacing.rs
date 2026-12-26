@@ -150,7 +150,7 @@ async fn steady_traffic_cannot_multiply_the_burst_by_direction_or_session_count(
 #[tokio::test(start_paused = true)]
 async fn weighted_lanes_rotate_accounts_before_tasks_and_keep_the_last_lane_moving() {
     let mut n = node(8000);
-    n.rate = Rate::new(8000, 1).unwrap();
+    n.rate = Rate::new(8000, 4).unwrap();
     let books = policy(
         n,
         &[
@@ -182,7 +182,9 @@ async fn weighted_lanes_rotate_accounts_before_tasks_and_keep_the_last_lane_movi
     }
     let log = log.lock().unwrap();
     let mut count = [0; 6];
-    for i in &log[1..71] {
+    // The physical four-byte burst leaves exactly two bulk bytes. Evaluate
+    // ten complete rotations after both have been used.
+    for i in &log[2..72] {
         count[*i] += 1
     }
     assert_eq!(&count[3..], &[20, 20, 10]);
@@ -193,9 +195,8 @@ async fn weighted_lanes_rotate_accounts_before_tasks_and_keep_the_last_lane_movi
 
 #[tokio::test(start_paused = true)]
 async fn cancelling_an_unstarted_waiter_never_resurrects_a_task_id() {
-    let mut n = node(8000);
-    n.rate = Rate::new(32, 1).unwrap();
-    let books = policy(n, &[("one", share(1000, 2))]);
+    // Constrain the shared account across both independent pools.
+    let books = policy(node(8000), &[("one", share(32, 2))]);
     let id = Uuid::new_v4();
     let mut task = books.begin("one", id).unwrap();
     copy(&task, Upload, File, 1).await;
@@ -222,7 +223,7 @@ async fn cancelling_an_unstarted_waiter_never_resurrects_a_task_id() {
 
 #[tokio::test(start_paused = true)]
 async fn dropped_head_wakes_an_already_waiting_neighbor() {
-    let mut n = node(32);
+    let mut n = node(8000);
     n.forwarding_bytes = 2;
     let books = policy(n, &[("owner", share(32, 1))]);
     let t = start(&books, "owner");
@@ -250,7 +251,7 @@ async fn dropped_head_wakes_an_already_waiting_neighbor() {
 #[tokio::test(start_paused = true)]
 async fn deadline_and_meter_loss_preempt_sleep_and_refuse_unused_grants() {
     for force in [false, true] {
-        let books = policy(node(32), &[("owner", share(32, 1))]);
+        let books = policy(node(8000), &[("owner", share(32, 1))]);
         let mut t = start(&books, "owner");
         let mut reserved = t.schedule(Download, Terminal, 1).await.unwrap();
         let mut waiting = Box::pin(t.schedule(Upload, Terminal, 1));
@@ -320,8 +321,8 @@ async fn unconfirmed_credit_stays_frozen_and_only_proven_failure_releases_it() {
 
 #[tokio::test(start_paused = true)]
 async fn small_interactive_input_gets_a_turn_without_starving_background_work() {
-    let n = node(32);
-    let books = policy(n, &[("a", share(8000, 1))]);
+    let n = node(8000);
+    let books = policy(n, &[("a", share(32, 1))]);
     let first = start(&books, "a");
     let second = start(&books, "a");
     copy(&first, Upload, File, 1).await;
@@ -382,7 +383,7 @@ async fn bulk_repolls_are_batched_without_losing_throughput_or_credit() {
     let rate = 29_000_000;
     let a = share(rate, 2);
     let burst = a.rate.burst_bytes() as usize;
-    let books = policy(node(rate), &[("alice", a)]);
+    let books = policy(node(200_000_000), &[("alice", a)]);
     let task = start(&books, "alice");
     let mut trace = copy(&task, Upload, File, burst).await;
     let mut left = 131_072;
@@ -422,7 +423,7 @@ async fn bulk_repolls_are_batched_without_losing_throughput_or_credit() {
 #[tokio::test(start_paused = true)]
 async fn waiting_for_a_file_batch_never_reserves_interactive_credit() {
     let a = share(800_000, 1);
-    let books = policy(node(800_000), &[("owner", a)]);
+    let books = policy(node(30_000_000), &[("owner", a)]);
     let bulk = start(&books, "owner");
     let interactive = start(&books, "owner");
     copy(&bulk, Upload, File, a.rate.burst_bytes() as usize).await;
@@ -444,7 +445,7 @@ async fn waiting_for_a_file_batch_never_reserves_interactive_credit() {
 
 #[tokio::test(start_paused = true)]
 async fn final_small_credits_are_never_held_for_an_unreachable_batch() {
-    let mut n = node(1_000_000);
+    let mut n = node(30_000_000);
     let mut a = share(1_000_000, 3);
     let burst = a.rate.burst_bytes();
     n.forwarding_bytes = burst + 3;
@@ -462,6 +463,130 @@ async fn final_small_credits_are_never_held_for_an_unreachable_batch() {
     assert_eq!(books.remaining().unwrap(), Some(0));
     assert!(matches!(
         task.schedule(Download, File, 1).await,
+        Err(Error::Capacity)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn saturated_tokyo_bulk_budget_keeps_interactive_capacity_available() {
+    let n = node(30_000_000);
+    let books = policy(
+        n,
+        &[
+            ("heavy", share(30_000_000, 1)),
+            ("shell", share(10_000_000, 3)),
+        ],
+    );
+    let heavy = start(&books, "heavy");
+    let second = start(&books, "heavy");
+    let interactive = start(&books, "shell");
+    let now = Instant::now();
+    let budget = Rate::quarter_second(21_000_000).unwrap();
+    let samples = copy(&heavy, Download, File, budget.burst_bytes() as usize).await;
+    envelope(&samples, budget);
+    assert_eq!(now.elapsed(), Duration::ZERO);
+    assert!(books.admits());
+    let mut network = Box::pin(second.schedule(Upload, Traffic::PrivateNetwork, 4096));
+    assert!(futures_util::poll!(&mut network).is_pending());
+    copy(&interactive, Upload, Terminal, 1).await;
+    copy(&interactive, Download, Terminal, 1024).await;
+    assert_eq!(now.elapsed(), Duration::ZERO);
+    assert!(futures_util::poll!(&mut network).is_pending());
+    let granted = network.await.unwrap();
+    assert!(now.elapsed() > Duration::ZERO && now.elapsed() <= Duration::from_millis(11));
+    assert!(granted.bytes() > 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn files_and_networks_share_one_aggregate_rate_in_both_directions() {
+    for (physical, cap) in [(30_000_000, 21_000_000), (200_000_000, 140_000_000)] {
+        let owner = share(30_000_000, 1);
+        let all = (0..8)
+            .map(|i| (i.to_string(), share(30_000_000, i % 3 + 1)))
+            .collect::<Vec<_>>();
+        let books = LocalBooks::provisioned(
+            Uuid::new_v4(),
+            node(physical),
+            all.into_iter().chain([("several".to_owned(), owner)]),
+        )
+        .unwrap();
+        let mut jobs = tokio::task::JoinSet::new();
+        for i in 0..12 {
+            let multi = i >= 8;
+            let name = if multi {
+                "several".to_owned()
+            } else {
+                i.to_string()
+            };
+            let task = start(&books, &name);
+            let direction = if i % 2 == 0 { Download } else { Upload };
+            let kind = if i % 3 == 0 {
+                Traffic::PrivateNetwork
+            } else {
+                File
+            };
+            jobs.spawn(async move { (multi, copy(&task, direction, kind, 512 * 1024).await) });
+        }
+        let mut trace = Vec::new();
+        let mut one = Vec::new();
+        while let Some(result) = jobs.join_next().await {
+            let (multi, samples) = result.unwrap();
+            if multi {
+                one.extend_from_slice(&samples)
+            }
+            trace.extend(samples)
+        }
+        trace.sort_by_key(|s| s.at);
+        one.sort_by_key(|s| s.at);
+        envelope(&trace, Rate::quarter_second(cap).unwrap());
+        envelope(&one, owner.rate);
+        let totals = books.totals().unwrap();
+        assert_eq!(totals.download.confirmed, 3 * 1024 * 1024);
+        assert_eq!(totals.upload.confirmed, 3 * 1024 * 1024);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_small_terminal_writes_cannot_take_the_entire_interactive_reserve() {
+    let books = policy(
+        node(30_000_000),
+        &[
+            ("busy", share(30_000_000, 1)),
+            ("other", share(10_000_000, 3)),
+        ],
+    );
+    let task = start(&books, "busy");
+    let now = Instant::now();
+    copy(&task, Download, File, 21_000_000 / 32).await;
+    for i in 0..16 {
+        let other = start(&books, "busy");
+        copy(
+            &other,
+            if i % 2 == 0 { Upload } else { Download },
+            Terminal,
+            1024,
+        )
+        .await;
+    }
+    let mut overflow = Box::pin(task.schedule(Upload, Terminal, 1));
+    assert!(futures_util::poll!(&mut overflow).is_pending());
+    copy(&start(&books, "other"), Download, Terminal, 1024).await;
+    assert_eq!(now.elapsed(), Duration::ZERO);
+    let grant = overflow.await.unwrap();
+    assert_eq!(grant.bytes(), 1);
+    assert!(now.elapsed() > Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_reservations_fail_at_setup_even_with_a_valid_total_rate() {
+    let mut physical = node(30_000_000);
+    physical.rate = Rate::new(30_000_000, 3).unwrap();
+    assert!(matches!(
+        LocalBooks::provisioned(
+            Uuid::new_v4(),
+            physical,
+            [("owner".to_owned(), share(30_000_000, 1))]
+        ),
         Err(Error::Capacity)
     ));
 }
