@@ -1,5 +1,6 @@
 //! The real RPC codec on a split WebSocket. Only time and the Server
 //! endpoint are supplied by the tests.
+mod rollover;
 use super::*;
 use crate::{
     control::test_peer,
@@ -21,10 +22,14 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message as Frame};
 type Socket = WebSocketStream<DuplexStream>;
 thread_local! {
     static ORIGIN: Cell<Instant> = Cell::new(Instant::now());
+    static SHIFT: Cell<i64> = const { Cell::new(0) };
 }
 fn now() -> usage::Result<UtcTimestamp> {
     let base: UtcTimestamp = "2026-12-23T02:12:00.000Z".parse().unwrap();
-    Ok(at(base, ORIGIN.get().elapsed().as_millis() as i64))
+    Ok(at(
+        base,
+        SHIFT.get() + ORIGIN.get().elapsed().as_millis() as i64,
+    ))
 }
 fn at(base: UtcTimestamp, ms: i64) -> UtcTimestamp {
     UtcTimestamp::from_unix_millis(base.unix_millis() + ms).unwrap()
@@ -90,6 +95,7 @@ impl Lab {
     }
     async fn start() -> Self {
         ORIGIN.set(Instant::now());
+        SHIFT.set(0);
         let grant = fixture();
         let (link, io) = test_peer::<Meter>().await;
         let events = link.subscribe();

@@ -63,6 +63,8 @@ impl Sample {
 pub(super) struct Account {
     pub(super) grant: Allocation,
     pub(super) lease: Lease,
+    // Scheduling only. Lease::stop permanently clears write authority.
+    pub(super) reserved_until: Instant,
     ledger: Ledger,
     tasks: HashMap<TaskId, Sample>,
     count: u32,
@@ -85,6 +87,11 @@ fn renewal(deadline: Instant) -> Instant {
         now + remaining / 2
     }
 }
+fn reservation(grant: &Allocation) -> Instant {
+    // Server issues the grant before we receive it. Use receipt + TTL as
+    // a conservative upper bound, independent of clock skew and RPC time.
+    Instant::now() + Duration::from_millis(grant.ttl_ms.get().into())
+}
 impl Account {
     pub(super) fn new(pool: &LocalBooks, grant: &Allocation, lease: Lease) -> Result<Option<Self>> {
         let renew_at = renewal(lease.until().ok_or("inactive lease")?);
@@ -106,6 +113,7 @@ impl Account {
             grant: grant.clone(),
             ledger,
             lease,
+            reserved_until: reservation(grant),
             tasks: HashMap::new(),
             count: 0,
             renew_at,
@@ -117,6 +125,11 @@ impl Account {
             return Err("changed metering authorization".into());
         }
         let old = self.grant.expires_at;
+        if renew && grant.expires_at > old {
+            // Even a renewal too late to restore this lease can extend
+            // Server's reservation. A shorter one cannot release it.
+            self.reserved_until = self.reserved_until.max(reservation(&grant));
+        }
         if self.lease.update(&grant, sent, renew).is_err() {
             self.lease.stop();
             return Ok(());

@@ -101,22 +101,26 @@ impl Entry {
             if let Some(body) = a.next(now, at)? {
                 return Ok(Some(Call::Send(body)));
             }
-            if a.lease.check().is_err() {
-                self.wait.clear();
-            } else {
+            let stopped = a.lease.check().is_err();
+            if !stopped {
                 // Acquire binds a task on Server. Keep a slot for every
                 // unresolved proof and decline excess joins before the RPC.
                 // The per-account busy flag serializes admission and reports.
                 self.wait.retain(|intent| a.can_attach(intent.id));
             }
-            if a.empty() && self.wait.is_empty() {
-                if closing || now >= a.idle() || a.lease.check().is_err() {
+            if a.empty() && (stopped || self.wait.is_empty()) {
+                if closing || now >= a.idle() || stopped {
                     return Ok(Some(match a.release()? {
                         Some(r) => Call::Send(Body::Return(r)),
                         None => Call::Freeze,
                     }));
                 }
                 *at = (*at).min(a.idle());
+            }
+            // Unbound requests retain their original timeout. Never join
+            // them to a stopped share or replace it before final evidence.
+            if stopped {
+                return Ok(None);
             }
         }
         if self.wait.is_empty() {
@@ -272,14 +276,16 @@ impl Controller {
         } else {
             // Original credit remains held on Server. Even a late release
             // cannot restore the already issued burst.
-            a.lease
-                .until()
-                .unwrap_or_else(|| Instant::now() + Duration::from_secs(60))
+            a.reserved_until
         };
         a.lease.stop();
         self.pool
             .retire(key, *scope.allocation_id.value().as_uuid())?;
-        e.available = delay + COOLDOWN;
+        e.available = e.available.max(delay + COOLDOWN);
+        if !e.wait.is_empty() {
+            // A local freeze has no RPC completion to wake the driver.
+            self.signal.notify_one();
+        }
         self.stop(scope)
     }
     fn complete(&mut self, answer: Completion) -> Result<()> {
