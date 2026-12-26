@@ -241,6 +241,135 @@ async fn shutdown_and_control_failure_preempt_pending_file_work() {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Receipt {
+    Exact,
+    Changed,
+    Missing,
+    Revoked,
+    IntentOnly,
+}
+
+async fn simultaneous_denial(receipt: Receipt) -> (Status, String) {
+    use crate::files::{http::Exchange, service::finish_transfer};
+    use tokio::io::AsyncReadExt;
+
+    let (guard, mut log, mut peer) = active(3000).await;
+    let drain = Drain::default();
+    let result = {
+        let upload = async {
+            log.record(Phase::Streaming).await?;
+            log.confirmed = log.grant.max_bytes.get();
+            log.record(Phase::Committing).await?;
+            assert!(receipt != Receipt::IntentOnly, "publication after denial");
+            log.record(Phase::Succeeded).await?;
+            Ok(())
+        };
+        let task = guard.guard(&drain, upload);
+        tokio::pin!(task);
+        for phase in [Phase::Streaming, Phase::Committing] {
+            if receipt == Receipt::IntentOnly && phase == Phase::Committing {
+                break;
+            }
+            let msg = tokio::select! {
+                _=&mut task=>panic!("upload ended before commit"),
+                msg=recv(&mut peer)=>msg,
+            };
+            let Body::Report(r) = msg.body else {
+                panic!("progress expected")
+            };
+            assert_eq!(r.phase, phase);
+            send(&mut peer, msg.request_id, Body::Recorded(r)).await;
+        }
+        let final_rpc = tokio::select! {
+            _=&mut task=>panic!("missing success report"),
+            msg=recv(&mut peer)=>msg,
+        };
+        let Body::Report(mut report) = final_rpc.body else {
+            panic!("report expected")
+        };
+        let expected = if receipt == Receipt::IntentOnly {
+            Phase::Committing
+        } else {
+            Phase::Succeeded
+        };
+        assert_eq!(report.phase, expected);
+        let renewal = tokio::select! {
+            _=&mut task=>panic!("premature completion"),
+            msg=recv(&mut peer)=>msg,
+        };
+        assert!(matches!(renewal.body, Body::Renew(_)));
+        // Once Server commits the upload it removes the live task. Queue
+        // both replies on the original link before polling the owner again.
+        if receipt == Receipt::Changed {
+            report.cleanup_pending = !report.cleanup_pending;
+        }
+        if receipt != Receipt::Missing {
+            send(&mut peer, final_rpc.request_id, Body::Recorded(report)).await;
+        }
+        if receipt == Receipt::Revoked {
+            send(
+                &mut peer,
+                None,
+                Body::Revoked(Lease {
+                    transfer_id: report.transfer_id,
+                    lease_id: report.lease_id,
+                }),
+            )
+            .await;
+        }
+        send(
+            &mut peer,
+            renewal.request_id,
+            Body::Denied(wire::Denied {
+                transfer_id: report.transfer_id,
+            }),
+        )
+        .await;
+        tokio::task::yield_now().await;
+        task.await
+    };
+    let (mut client, io) = tokio::io::duplex(8192);
+    let mut web = Exchange::new(io, "https://localhost".into());
+    let outcome = finish_transfer(&mut web, &mut log, result).await;
+    web.finish(outcome).await;
+    let mut response = String::new();
+    client.read_to_string(&mut response).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), recv(&mut peer))
+            .await
+            .is_err()
+    );
+    (log.status(), response)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_committed_upload_survives_a_simultaneous_renewal_denial() {
+    let (status, response) = simultaneous_denial(Receipt::Exact).await;
+    assert_eq!(status.phase, Phase::Succeeded);
+    assert_eq!(status.sequence.get(), 3);
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert_eq!(body.as_bytes(), wire::encode(&status).unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn renewal_denial_cannot_promote_missing_changed_or_revoked_upload_evidence() {
+    for receipt in [Receipt::Changed, Receipt::Missing, Receipt::Revoked] {
+        let (status, response) = simultaneous_denial(receipt).await;
+        assert_eq!(status.phase, Phase::Committing);
+        let code = if receipt == Receipt::Revoked {
+            403
+        } else {
+            503
+        };
+        assert!(response.starts_with(&format!("HTTP/1.1 {code} ")));
+    }
+    let (status, response) = simultaneous_denial(Receipt::IntentOnly).await;
+    assert_eq!(status.phase, Phase::Streaming);
+    assert!(response.starts_with("HTTP/1.1 403 "));
+}
+
 #[tokio::test(start_paused = true)]
 async fn broken_generation_cannot_confirm_another_commit() {
     let (guard, mut progress, mut peer) = active(60000).await;

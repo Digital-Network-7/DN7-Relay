@@ -90,10 +90,26 @@ async fn exchange(
             transfer(policy, ctx, web, &mut progress, length, deadline),
         )=>result,
     };
-    if result.is_err() && ctx.link.alive() {
+    finish_transfer(web, &mut progress, result).await
+}
+
+// All SSH and payload work has stopped. Publish only the acknowledged
+// status of this upload, once, without opening another target operation.
+pub(super) async fn finish_transfer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    web: &mut Exchange<S>,
+    progress: &mut Progress,
+    result: Outcome<()>,
+) -> Outcome<()> {
+    let result = progress.resolve(result);
+    if result.is_err() {
         progress.stop().await;
     }
-    result
+    result?;
+    if progress.grant.operation == Operation::Upload {
+        let status = wire::encode(&progress.status()).map_err(|_| Fault::Failed)?;
+        web.json(progress.grant.transfer_id, &status).await?;
+    }
+    Ok(())
 }
 
 async fn transfer(
@@ -305,6 +321,5 @@ async fn upload(
         log.cleanup_if_authorized(file.cleanup()).await;
     }
     log.record(phase).await?;
-    let status = wire::encode(&log.status()).map_err(|_| Fault::Failed)?;
-    web.json(log.grant.transfer_id, &status).await
+    Ok(())
 }

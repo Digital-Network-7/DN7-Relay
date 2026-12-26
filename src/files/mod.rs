@@ -13,6 +13,7 @@ pub use service::{run, run_authorized};
 enum Fault {
     Invalid,
     Denied,
+    RenewalDenied,
     Failed,
     AtCapacity,
     Unavailable,

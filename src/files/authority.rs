@@ -12,7 +12,7 @@ use dn7_protocol::{
     },
     types::{ByteCount, RequestId, SequenceNumber},
 };
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use std::time::Duration;
 use tokio::{
     sync::broadcast,
@@ -100,6 +100,7 @@ impl Authority {
                 confirmed: 0,
                 cleanup: false,
                 in_flight: false,
+                upload_reply: None,
             },
         ))
     }
@@ -136,6 +137,9 @@ impl Authority {
                 }
                 _=sleep_until(expires)=>return Err(Fault::Denied),
                 Some((id,answer))=renewals.next(),if !renewals.is_empty()=>{
+                    if matches!(answer, Err(Fault::Denied)) {
+                        return Err(Fault::RenewalDenied);
+                    }
                     let Body::Renewed(renewed)=answer? else {return Err(Fault::Unavailable)};
                     self.lease.accept(id,renewed,self.epoch.elapsed()).map_err(|_|Fault::Denied)?;
                     renew_at=crate::control::next_renewal(expires, Instant::now(), self.epoch+self.lease.expires());
@@ -167,6 +171,9 @@ pub(super) struct Progress {
     pub(super) confirmed: u64,
     pub(super) cleanup: bool,
     in_flight: bool,
+    // Only the reply to an already published upload can outlive the work
+    // future. Never retain a read, write, commit authorization or cleanup.
+    upload_reply: Option<BoxFuture<'static, Outcome<Body>>>,
 }
 
 impl Progress {
@@ -194,12 +201,42 @@ impl Progress {
         let mut pending = self.machine.clone();
         pending.record(report).map_err(|_| Fault::Unavailable)?;
         self.in_flight = true;
-        let Body::Recorded(ack) = rpc(&self.link, fresh(), Body::Report(report)).await? else {
+        let reply = if phase == Phase::Succeeded && self.grant.operation == wire::Operation::Upload
+        {
+            let link = self.link.clone();
+            let request = async move { rpc(&link, fresh(), Body::Report(report)).await };
+            let result = self.upload_reply.insert(request.boxed()).await;
+            self.upload_reply = None;
+            result
+        } else {
+            rpc(&self.link, fresh(), Body::Report(report)).await
+        };
+        let Body::Recorded(ack) = reply? else {
             return Err(Fault::Unavailable);
         };
         self.machine = pending;
         self.in_flight = false;
         Ok(ack)
+    }
+    // Server removes the active lease when it records success. A renewal
+    // can then be denied in the same poll as that final receipt. Once
+    // guard has dropped all file work, check only the original RPC, once,
+    // without waiting, replaying it or relaxing its correlation checks.
+    pub(super) fn resolve(&mut self, result: Outcome<()>) -> Outcome<()> {
+        if result != Err(Fault::RenewalDenied) {
+            return result;
+        }
+        let Some(reply) = self.upload_reply.take() else {
+            return Err(Fault::Denied);
+        };
+        let Some(Ok(Body::Recorded(report))) = reply.now_or_never() else {
+            return Err(Fault::Unavailable);
+        };
+        self.machine
+            .record(report)
+            .map_err(|_| Fault::Unavailable)?;
+        self.in_flight = false;
+        Ok(())
     }
     pub(super) async fn checkpoint(&mut self) -> Outcome<()> {
         if self
@@ -229,7 +266,7 @@ impl Progress {
     }
 
     pub(super) async fn stop(&mut self) {
-        if self.in_flight || self.status().phase.stopped() {
+        if !self.link.alive() || self.in_flight || self.status().phase.stopped() {
             return;
         }
         let phase = if self.status().phase == Phase::Committing {
