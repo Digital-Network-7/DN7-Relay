@@ -172,8 +172,9 @@ impl Grant {
             .accept_renewal(reply.request_id, &reply.payload, self.start.elapsed())
             .map_err(|_| AuthInvalidGrant)?;
         let ttl = Duration::from_millis(reply.payload.lease_ttl_ms.get().into());
-        self.expires = self.start + sent + ttl;
-        self.renew_at = self.start + sent + ttl / 3;
+        let base = self.start + sent;
+        self.renew_at = crate::control::next_renewal(self.expires, base, base + ttl);
+        self.expires = base + ttl;
         Ok(())
     }
 }
@@ -392,6 +393,44 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_capped_terminal_renewal_keeps_the_cutoff_without_another_early_request() {
+        use dn7_protocol::v1::control::decode_server;
+        for (ttl_ms, expiry, next) in [(40_000, 60, 60), (9_000, 29, 29), (60_000, 80, 40)] {
+            let Down::Accepted(accepted) = decode_server(include_bytes!(concat!(
+                env!("DN7_CORE"),
+                "/contracts/v1/fixtures/valid/downstream/accepted.json"
+            )))
+            .unwrap() else {
+                panic!()
+            };
+            let Down::Renewed(mut reply) = decode_server(include_bytes!(concat!(
+                env!("DN7_CORE"),
+                "/contracts/v1/fixtures/valid/downstream/renewed.json"
+            )))
+            .unwrap() else {
+                panic!()
+            };
+            let start = Instant::now();
+            let mut grant = Grant::new(accepted.payload, start, Duration::ZERO).unwrap();
+            let sent = grant.renew_at - start;
+            tokio::time::advance(sent).await;
+            let id = reply.request_id;
+            grant.lease.begin_renewal(id, sent).unwrap();
+            reply.payload.lease_ttl_ms = NonZeroU32::new(ttl_ms).unwrap();
+            grant
+                .complete(Renewal {
+                    id,
+                    sent,
+                    reply: Ok(Down::Renewed(reply)),
+                })
+                .unwrap();
+            assert_eq!(grant.expires, start + Duration::from_secs(expiry));
+            assert_eq!(grant.renew_at, start + Duration::from_secs(next));
+            assert!(grant.lease.check(Duration::from_secs(expiry)).is_err());
+        }
+    }
 
     #[test]
     fn resize_order_around_binary_input_is_stable() {

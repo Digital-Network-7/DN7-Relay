@@ -47,6 +47,8 @@ The [process test](tools/lab/tests/processes.rs) picks loopback ports, creates d
 
 A running relay with an explicit policy stops admission on SIGTERM or Ctrl+C. The private ready probe then returns 503, the drain metric becomes 1, and pending setups stop. Established sessions remain subject to revocations and their lease deadlines throughout the grace period, at most five minutes. A second signal ends the grace period. The final close and state report have at most five additional seconds. No terminal bytes can be forwarded during this cleanup.
 
+When a terminal or file renewal keeps or shortens the current deadline, Relay uses that cutoff without further early renewals. An earlier revocation or drain deadline still takes precedence. A renewal that extends the lease preserves the regular schedule.
+
 The [pressure tests](tools/lab/tests/support/pressure.rs) cover a full output window, stalled input, excessive input, invalid cumulative receipts and drain cancellation. The real-time stall checks exercise both directions across multiple lease renewals.
 
 A 64 KiB input limit includes queued and outstanding bytes. Adjacent data is compacted into runs of at most 32 KiB. Repeated resizes merge only when there is no intervening input. A separate 512-command limit bounds metadata even for alternating single-byte writes and resizes. A blocked write or unacknowledged output with no progress for 30 seconds ends only that session.

@@ -96,6 +96,17 @@ pub(crate) struct Link<R: Role> {
 const LIMIT: usize = 256;
 pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
+// Terminal and file owners check expiry before their renewal timer. During
+// a drain Server may only echo (or shorten) the old deadline. Renewing
+// after a third of each shrinking interval cannot extend that lease.
+pub(crate) fn next_renewal(previous: Instant, base: Instant, expires: Instant) -> Instant {
+    if expires <= previous {
+        expires
+    } else {
+        base + expires.saturating_duration_since(base) / 3
+    }
+}
+
 impl<R: Role> Link<R> {
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<R::Event> {
         self.events.subscribe()

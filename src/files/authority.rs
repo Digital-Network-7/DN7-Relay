@@ -138,8 +138,7 @@ impl Authority {
                 Some((id,answer))=renewals.next(),if !renewals.is_empty()=>{
                     let Body::Renewed(renewed)=answer? else {return Err(Fault::Unavailable)};
                     self.lease.accept(id,renewed,self.epoch.elapsed()).map_err(|_|Fault::Denied)?;
-                    let now=Instant::now();
-                    renew_at=now+(self.epoch+self.lease.expires()).saturating_duration_since(now)/3;
+                    renew_at=crate::control::next_renewal(expires, Instant::now(), self.epoch+self.lease.expires());
                 }
                 _=sleep_until(renew_at),if renewals.is_empty()=>{
                     let id=fresh();

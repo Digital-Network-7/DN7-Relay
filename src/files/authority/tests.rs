@@ -182,6 +182,40 @@ async fn renewal_can_never_outlive_old_expiry_without_a_timely_ack() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_capped_file_renewal_stops_at_the_cutoff_without_another_early_request() {
+    for ttl_ms in [2000_u32, 600] {
+        let (guard, _progress, mut peer) = active(3000).await;
+        let drain = Drain::default();
+        let task = guard.guard(&drain, pending::<Outcome<()>>());
+        tokio::pin!(task);
+        let msg = tokio::select! {
+            _=&mut task=>panic!("first renewal missing"),
+            msg=recv(&mut peer)=>msg,
+        };
+        let Body::Renew(r) = msg.body else {
+            panic!("renew required")
+        };
+        let at = Instant::now();
+        send(
+            &mut peer,
+            msg.request_id,
+            Body::Renewed(Renewed {
+                transfer_id: r.transfer_id,
+                lease_id: r.lease_id,
+                renewal_sequence: r.renewal_sequence,
+                lease_ttl_ms: ttl_ms.try_into().unwrap(),
+            }),
+        )
+        .await;
+        tokio::select! {
+            result=&mut task=>assert_eq!(result, Err(Fault::Denied)),
+            _=recv(&mut peer)=>panic!("repeated renewal against a fixed cutoff"),
+        }
+        assert_eq!(at.elapsed(), Duration::from_millis(ttl_ms.into()));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn shutdown_and_control_failure_preempt_pending_file_work() {
     for closed in [false, true] {
         let (guard, _log, mut peer) = active(60000).await;
