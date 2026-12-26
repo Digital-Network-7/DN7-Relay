@@ -226,6 +226,68 @@ async fn close(socket: &mut Socket) {
     );
 }
 
+// Only the re-executed test gets a lower descriptor ceiling. Queue the
+// connection without yielding to this single-threaded runtime, then let the
+// listener run against an exhausted descriptor table.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "current_thread")]
+async fn terminal_survives_descriptor_pressure() {
+    const CHILD: &str = "DN7_RELAY_LIMITED_ACCEPT_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"ulimit -n 48 || exit 1; exec "$@""#, "dn7-test"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "terminal_survives_descriptor_pressure",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{stderr}");
+        assert!(stderr.contains("listener retry scheduled"), "{stderr}");
+        assert!(stderr.contains("listener recovered"), "{stderr}");
+        return;
+    }
+    let mut rig = Rig::start(Fault::None, Duration::from_secs(60)).await;
+    let (mut active, _) = rig.open(&rig.ticket("active")).await;
+    assert!(matches!(event(&mut active).await, Reply::Ready(_)));
+    let epoch = rig.issuer.lock().unwrap().current_epoch();
+    let pending = std::net::TcpStream::connect(rig.cfg.terminal).unwrap();
+    let mut files = Vec::new();
+    loop {
+        assert!(files.len() < 48, "missing child descriptor limit");
+        match std::fs::File::open("/dev/null") {
+            Ok(file) => files.push(file),
+            Err(error) => {
+                assert_eq!(error.raw_os_error(), Some(24)); // EMFILE on Darwin and Linux
+                break;
+            }
+        }
+    }
+    sleep(Duration::from_millis(50)).await;
+    drop(files);
+    drop(pending);
+    assert!(rig.tasks.try_join_next().is_none());
+    let (mut next, _) = timeout(Duration::from_secs(5), rig.open(&rig.ticket("next")))
+        .await
+        .unwrap();
+    assert!(matches!(event(&mut next).await, Reply::Ready(_)));
+    assert_eq!(rig.issuer.lock().unwrap().current_epoch(), epoch);
+    rig.drain.request(Duration::from_secs(5));
+    close(&mut active).await;
+    close(&mut next).await;
+    timeout(Duration::from_secs(3), rig.tasks.join_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(rig.counts(), (2, 2, 2));
+}
+
 #[tokio::test]
 async fn concurrent_redemption_and_unrelated_session_share_one_channel() {
     let rig = Rig::start(Fault::None, Duration::from_secs(60)).await;

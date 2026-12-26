@@ -45,6 +45,10 @@ The [process test](tools/lab/tests/processes.rs) picks loopback ports, creates d
 
 ## Connection draining
 
+The public TCP listener for terminals, file transfers or Agent standby pauses new accepts on transient `accept` errors. Delays start at 10 ms for connection errors or 100 ms for resource pressure, doubling up to one second. Existing work, deadlines and drain signals remain active. A hard error or another failure after 40 waits or 30 seconds of consecutive failures still stops the service. Private HTTP probes keep their own listener behavior.
+
+Check descriptor and memory usage if `listener retry scheduled` recurs. The listener warns at most once every 15 seconds and logs `listener recovered` on the next successful accept after a warning. Queued handshakes can still fill all available slots after recovery. The existing admission limit continues to reject excess connections.
+
 A running relay with an explicit policy stops admission on SIGTERM or Ctrl+C. The private ready probe then returns 503, the drain metric becomes 1, and pending setups stop. Established sessions remain subject to revocations and their lease deadlines throughout the grace period, at most five minutes. A second signal ends the grace period. The final close and state report have at most five additional seconds. No terminal bytes can be forwarded during this cleanup.
 
 When a terminal or file renewal keeps or shortens the current deadline, Relay uses that cutoff without further early renewals. An earlier revocation or drain deadline still takes precedence. A renewal that extends the lease preserves the regular schedule.

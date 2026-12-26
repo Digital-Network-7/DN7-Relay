@@ -1,4 +1,5 @@
 //! Bounded browser entry, private probes, and one authenticated control owner.
+mod accept;
 mod drain;
 use crate::{
     Result,
@@ -331,6 +332,7 @@ async fn serve_bound<S: Service>(
         revocations,
     );
     let listen = async move {
+        let mut incoming = accept::Accept::default();
         let mut tasks = JoinSet::new();
         let announced = drain.started();
         tokio::pin!(announced);
@@ -341,7 +343,7 @@ async fn serve_bound<S: Service>(
                 task = tasks.join_next(), if !tasks.is_empty() => {
                     if let Some(Err(error))=task {return Err(error.into());}
                 }
-                next = public.accept() => {
+                next = incoming.next(|| public.accept()) => {
                     let (tcp, _) = next?;
                     if settings.policy.books().is_some_and(|books|!books.admits()){continue}
                     let Some(channel) = current.borrow().clone().filter(Link::alive) else {
