@@ -396,13 +396,27 @@ pub(crate) async fn serve<T: Target>(
         Ok(pty) => owner.active(&mut reader, &mut available, pty).await,
         Err(code) => Err(code),
     };
+    drop(reader);
+    conclude(owner, id, entered, outcome, available).await;
+}
+
+async fn conclude(
+    mut owner: Owner,
+    id: RequestId,
+    entered: bool,
+    outcome: Outcome<Option<u32>>,
+    available: Option<Out>,
+) {
     if let Some(mut usage) = owner.usage.take() {
         usage.stop();
     }
     owner.machine.stop();
+    // Only a validated client Close or a clean PTY exit returns Ok from
+    // active. The sink can be owned by a cancelled binary write in either
+    // case. Never flush a partial frame or derive Server state from the sink.
+    let normal = entered && outcome.is_ok();
     let Some(mut out) = available.filter(|_| !owner.ready_write_pending) else {
-        drop(reader);
-        let _ = timeout(RPC_TIMEOUT, owner.finish(false)).await;
+        let _ = timeout(RPC_TIMEOUT, owner.finish(normal)).await;
         return;
     };
     let reason = if owner.closing {
@@ -429,7 +443,6 @@ pub(crate) async fn serve<T: Target>(
             payload: ErrorPayload::new(outcome.err().unwrap_or(RelayUnavailable), true, false),
         })
     };
-    let normal = entered && matches!(reason, Some(Reason::User | Reason::Exit));
     let _ = tokio::join!(
         timeout(RPC_TIMEOUT, owner.finish(normal)),
         timeout(RPC_TIMEOUT, async {
@@ -452,7 +465,75 @@ pub(crate) async fn serve<T: Target>(
 mod tests {
     use super::*;
     use crate::control::{Terminal as TerminalRole, test_peer};
-    use dn7_protocol::v1::control::decode_server;
+    use dn7_protocol::v1::control::{decode_relay, decode_server, encode_server};
+
+    #[tokio::test(start_paused = true)]
+    async fn final_progress_survives_cancellation_of_the_browser_output_writer() {
+        use SessionState::{Closed, Closing, Failed};
+        for (entered, closing, result, expected) in [
+            (true, true, Ok(None), &[Closing, Closed][..]),
+            (true, false, Ok(Some(7)), &[Closing, Closed][..]),
+            (true, false, Err(RelayUnavailable), &[Failed][..]),
+            (true, false, Err(ProtocolInvalidState), &[Failed][..]),
+            (false, true, Err(ProtocolInvalidState), &[Failed][..]),
+        ] {
+            let (channel, mut peer) = test_peer::<TerminalRole>().await;
+            let Down::Accepted(reply) = decode_server(include_bytes!(concat!(
+                env!("DN7_CORE"),
+                "/contracts/v1/fixtures/valid/downstream/accepted.json"
+            )))
+            .unwrap() else {
+                panic!()
+            };
+            let start = Instant::now();
+            let id = reply.payload.session_id;
+            let mut grant = Grant::new(reply.payload, start, Duration::ZERO).unwrap();
+            grant.last = if entered { 2 } else { 1 };
+            let seq = grant.last + 1;
+            let owner = Owner {
+                machine: RelaySession::default(),
+                drain: Drain::default(),
+                events: channel.subscribe(),
+                channel,
+                id,
+                deadline: start + Duration::from_secs(20),
+                grant: Some(grant),
+                closing,
+                revoke_reason: None,
+                ready_write_pending: !entered,
+                books: LocalBooks::new(uuid::Uuid::new_v4()).unwrap(),
+                usage: None,
+            };
+            // During an async write, the browser sink is owned by the
+            // cancelled send future. No final browser send is possible.
+            let server = async {
+                for (offset, state) in expected.iter().enumerate() {
+                    let frame = loop {
+                        match peer.next().await.unwrap().unwrap() {
+                            Message::Ping(_) => peer.flush().await.unwrap(),
+                            Message::Text(frame) => break frame,
+                            _ => panic!("unexpected control frame"),
+                        }
+                    };
+                    let Up::Progress(report) = decode_relay(frame.as_bytes()).unwrap() else {
+                        panic!()
+                    };
+                    assert_eq!(report.payload.state, *state);
+                    assert_eq!(report.payload.session_id, id);
+                    assert_eq!(report.payload.seq.get(), seq + offset as u64);
+                    let ack = encode_server(&Down::Progressed(report)).unwrap();
+                    peer.send(Message::text(String::from_utf8(ack).unwrap()))
+                        .await
+                        .unwrap();
+                }
+            };
+            timeout(RPC_TIMEOUT * 2, async {
+                tokio::join!(conclude(owner, fresh(), entered, result, None), server)
+            })
+            .await
+            .unwrap();
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn only_the_lease_owner_counts_a_revoke_seen_during_duplicate_attachment() {
