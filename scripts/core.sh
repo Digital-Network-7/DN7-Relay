@@ -74,6 +74,8 @@ check_tag() {
         fail "policy revision is absent from fetched main history"
     git -C "$1" cat-file -e "$policy:crates/dn7-policy/src/lib.rs" ||
         fail "missing policy library"
+    git -C "$1" cat-file -e "$policy:crates/dn7-protocol/src/admission/v1.rs" ||
+        fail "missing business admission V1"
     git -C "$1" cat-file -e "$policy:crates/dn7-policy/src/accept.rs" ||
         fail "missing listener policy"
     git -C "$1" cat-file -e "$policy:crates/dn7-policy/src/ssh.rs" ||

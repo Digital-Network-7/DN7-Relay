@@ -1,6 +1,6 @@
 [workspace]
 members = ["tools/lab"]
-exclude = [".deps/DN7-Core-c4cedec89ec1"]
+exclude = [".deps/DN7-Core-2d01779f8bf4"]
 resolver = "3"
 
 [workspace.package]
@@ -12,8 +12,8 @@ publish = false
 [workspace.dependencies]
 russh = { version = "0.67.1", default-features = false, features = ["aws-lc-rs", "cipher-aes-gcm", "kex-ecdh", "kex-mlkem", "key-ecdsa"] }
 zeroize = "1"
-dn7-protocol = { path = ".deps/DN7-Core-c4cedec89ec1/crates/dn7-protocol" }
-dn7-policy = { path = ".deps/DN7-Core-c4cedec89ec1/crates/dn7-policy", features = ["identity", "accept"] }
+dn7-protocol = { path = ".deps/DN7-Core-2d01779f8bf4/crates/dn7-protocol" }
+dn7-policy = { path = ".deps/DN7-Core-2d01779f8bf4/crates/dn7-policy", features = ["identity", "accept"] }
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs","tls12"] }

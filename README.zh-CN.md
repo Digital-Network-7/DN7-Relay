@@ -23,7 +23,7 @@ sh scripts/core.sh prepare
 cargo fetch --locked
 ```
 
-[core.lock](core.lock) 固定终端基线 [DN7 Core v0.1.0-rc.1](https://github.com/Digital-Network-7/DN7-Core/tree/v0.1.0-rc.1)、[待命路由 V1 的提交](https://github.com/Digital-Network-7/DN7-Core/blob/da2a7755dfe41e9ff8b3ecaaab4f2d6018ce80e47526023ae3501bd47d46d83e/contracts/route/v1/README.zh-CN.md)和[文件协议 V1 的提交](https://github.com/Digital-Network-7/DN7-Core/tree/70b8294ea89e2c4a35fc8a59418c45137d1853a23de4388cb607bcbdf5c533e9)。`prepare` 核对标注标签、完整 SHA-256 提交号和 main 历史，确认终端协议和公共类型保持不变。还会验证[用量协议 V1](https://github.com/Digital-Network-7/DN7-Core/blob/b490690921df0f281dbf497d047885e68602767a8d055fadb4de848289702057/contracts/metering/v1/README.zh-CN.md) 所在提交没有更改已锁定的文件、Agent 和待命路由定义。[共享调度规则](https://github.com/Digital-Network-7/DN7-Core/tree/c4cedec89ec1b681db1669b82f848b64cf39d2a493cec149c220996aa72e95e7/crates/dn7-policy)的提交单独锁定。只在 `.deps/DN7-Core-c4cedec89ec1` 不存在时创建检出，保留原有依赖。Cargo 使用带版本号的本地路径，两个包的编译期样例也使用同一个已验证目录。单靠 [Cargo.lock](Cargo.lock) 无法核验这份代码的提交号。
+[core.lock](core.lock) 固定终端基线 [DN7 Core v0.1.0-rc.1](https://github.com/Digital-Network-7/DN7-Core/tree/v0.1.0-rc.1)、[待命路由 V1 的提交](https://github.com/Digital-Network-7/DN7-Core/blob/da2a7755dfe41e9ff8b3ecaaab4f2d6018ce80e47526023ae3501bd47d46d83e/contracts/route/v1/README.zh-CN.md)和[文件协议 V1 的提交](https://github.com/Digital-Network-7/DN7-Core/tree/70b8294ea89e2c4a35fc8a59418c45137d1853a23de4388cb607bcbdf5c533e9)。`prepare` 核对标注标签、完整 SHA-256 提交号和 main 历史，确认终端协议和公共类型保持不变。还会验证[用量协议 V1](https://github.com/Digital-Network-7/DN7-Core/blob/b490690921df0f281dbf497d047885e68602767a8d055fadb4de848289702057/contracts/metering/v1/README.zh-CN.md) 所在提交没有更改已锁定的文件、Agent 和待命路由定义。[共享调度规则](https://github.com/Digital-Network-7/DN7-Core/tree/2d01779f8bf4a9b5fdf5caefab937c5265062c0201f015a2fe2486b76b39d257/crates/dn7-policy)的提交单独锁定。只在 `.deps/DN7-Core-2d01779f8bf4` 不存在时创建检出，保留原有依赖。Cargo 使用带版本号的本地路径，两个包的编译期样例也使用同一个已验证目录。单靠 [Cargo.lock](Cargo.lock) 无法核验这份代码的提交号。
 
 工具链与依赖缓存完成后，可离线执行以下检查。多进程测试需要有权限监听和连接本机回环端口。
 
@@ -176,7 +176,7 @@ Server 确认上传成功后会移除活跃任务。续租拒绝与最终回执�
 
 可选的本机接收程序主动连接固定的 Server 回环地址，使用 TLS 1.3。配置文件 `network.json` 含 `control` 和 `carrier`，后者包含 `relay_id`、`instance_id` 和 `region`。同一私有目录只放配置和 `instance.der`、`instance.key`、`control-ca.der`、`control.der`。各角色使用独立密钥，客户端证书通用名为 `<instance_id>.network`。混用目录、多余文件及身份不符均会被拒绝。
 
-每次连接从空状态开始，按[私网控制 V1](https://github.com/Digital-Network-7/DN7-Core/blob/c4cedec89ec1b681db1669b82f848b64cf39d2a493cec149c220996aa72e95e7/contracts/network/v1/README.zh-CN.md) 逐网应用新版本。相同版本和内容可重复回执，倒退或冲突时断开。每连接最多留存 65,536 个私网的版本记录，含撤销标记。容量用尽时中断连接，避免丢失已有记录。该内存边界与设备数无关。重连时须重新同步。本角色没有成员密钥、数据监听或转发授权。可运行[四进程联调](https://github.com/Digital-Network-7/DN7-Agent/blob/main/tools/local/README.zh-CN.md#私网通知)验证。
+每次连接从空状态开始，按[私网控制 V1](https://github.com/Digital-Network-7/DN7-Core/blob/2d01779f8bf4a9b5fdf5caefab937c5265062c0201f015a2fe2486b76b39d257/contracts/network/v1/README.zh-CN.md) 逐网应用新版本。相同版本和内容可重复回执，倒退或冲突时断开。每连接最多留存 65,536 个私网的版本记录，含撤销标记。容量用尽时中断连接，避免丢失已有记录。该内存边界与设备数无关。重连时须重新同步。本角色没有成员密钥、数据监听或转发授权。可运行[四进程联调](https://github.com/Digital-Network-7/DN7-Agent/blob/main/tools/local/README.zh-CN.md#私网通知)验证。
 
 ## 相关项目
 
