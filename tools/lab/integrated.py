@@ -234,7 +234,8 @@ def main():
     parser.add_argument("--files", action="store_true", help="include an isolated Transfer V1 role")
     parser.add_argument("--paced", action="store_true", help="exercise disjoint local rate and burst shares")
     parser.add_argument("--long-run", action="store_true", help="verify real ticket expiry and renewal")
-    parser.add_argument("--limit-check", action="store_true", help="test refusal without excess credit")
+    parser.add_argument("--limit-check", nargs="?", const="upload", choices=("upload", "download"),
+                        help="test refusal without excess credit, exhausted in the chosen direction")
     parser.add_argument("--metered", action="store_true", help="require live server accounting")
     parser.add_argument("--meter-loss", action="store_true", help="end the test authority mid-upload")
     parser.add_argument("--node-budget", action="store_true", help="check operator drain and hard stop")
@@ -348,7 +349,7 @@ def main():
                 verify(api, ids, lambda: exercise_terminal(api, ids, bindir, client, admin),
                        admin, files, args.long_run)
             elif args.limit_check:
-                verify_limit(api, ids, files)
+                verify_limit(api, ids, files, args.limit_check)
             elif args.check:
                 started = time.monotonic()
                 exercise(api, ids, bindir, client, admin, files, args.long_run)

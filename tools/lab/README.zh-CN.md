@@ -112,9 +112,10 @@ python3 -B tools/lab/integrated.py --check --files --server ../DN7-Server/target
 ```sh
 python3 -B tools/lab/integrated.py --check --files --paced --server ../DN7-Server/target/debug/dn7-server
 python3 -B tools/lab/integrated.py --check --files --limit-check --server ../DN7-Server/target/debug/dn7-server
+python3 -B tools/lab/integrated.py --check --files --limit-check download --server ../DN7-Server/target/debug/dn7-server
 ```
 
-`--limit-check` 在不允许超额的情况下分别验证上传中和上传前额度耗尽。仅在原连接仍持有有效权限时移除该次上传的私有临时文件。撤权、过期或进度确认不明时不得通过重新连接清理。
+`--limit-check` 在不允许超额的情况下分别验证上传中和上传前额度耗尽。下载场景核对部分响应的精确内容、空文件成功、非空文件没有可用额度时首个响应为 JSON 503。两个场景均核查 Relay 计量与 Server 确认字节数。仅在原连接仍持有有效权限时移除该次上传的私有临时文件。撤权、过期或进度确认不明时不得通过重新连接清理。
 
 [测试程序](pacing_lab.py)把一份合计 30 Mbps 的模拟许可拆为两份独立的速率和突发份额。终端分配 1 Mbps 和 4 字节高速量，文件分配 29 Mbps 和 4,096 字节高速量。测试中特意降低超额速率和突发值，使单条终端输入和单个文件块都需要分段写入。用量核对包括两份高速计数、节点剩余许可、双向实际写入量与总耗时下界。加上 `--long-run` 可跨过首个租期。这里的速率、时长与额度仅用于测试。
 

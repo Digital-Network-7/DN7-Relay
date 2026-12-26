@@ -82,6 +82,7 @@ jobs:
           python3 -B tools/lab/integrated.py --check --files --host-keys --metered --server "$staging/target/debug/dn7-server"
           python3 -B tools/lab/integrated.py --check --files --paced --server "$staging/target/debug/dn7-server"
           python3 -B tools/lab/integrated.py --check --files --limit-check --server "$staging/target/debug/dn7-server"
+          python3 -B tools/lab/integrated.py --check --files --limit-check download --server "$staging/target/debug/dn7-server"
           python3 -B tools/lab/integrated.py --check --files --metered --server "$staging/target/debug/dn7-server"
           python3 -B tools/lab/integrated.py --check --files --metered --meter-loss --server "$staging/target/debug/dn7-server"
           python3 -B tools/lab/integrated.py --check --files --metered --node-budget --server "$staging/target/debug/dn7-server"

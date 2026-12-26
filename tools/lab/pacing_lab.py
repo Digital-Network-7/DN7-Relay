@@ -72,7 +72,14 @@ def configure_limit(node, files):
     path.write_text(json.dumps(registration))
 
 
-def verify_limit(api, ids, files):
+def verify_limit(api, ids, files, first):
+    if first == "download":
+        partial_download(api, ids, files)
+        exhausted_downloads(api, ids, files)
+        files.totals(0, 4096)
+        api.call("POST", "auth/logout", 204)
+        print("Verified partial, empty and refused SFTP downloads without excess bytes")
+        return
     # Lack of credit is not loss of authority. The first task can still
     # unlink its own file, while the second should never open one.
     for name, count, up in (("partial.dat", 32768, 4096), ("exhausted.dat", 4, 0)):
@@ -82,6 +89,32 @@ def verify_limit(api, ids, files):
         if (final["cleanup_pending"] or (files.root / name).exists()
                 or any(files.root.glob(f'.dn7-upload-{grant["transfer_id"]}-*'))):
             raise RuntimeError("exhausted upload left a staging file despite active authority")
+    exhausted_downloads(api, ids, files)
     files.totals(4096, 0)
     api.call("POST", "auth/logout", 204)
-    print("Verified refusal before and during SFTP upload without unauthorized excess bytes")
+    print("Verified upload exhaustion, empty download and refusal before the first download byte")
+
+def exhausted_downloads(api, ids, files):
+    (files.root / "empty.dat").write_bytes(b"")
+    empty = files.issue(api, ids, "download", "empty.dat")
+    if files.request(empty) != b"":
+        raise RuntimeError("empty download consumed a payload slice")
+    files.wait_for(api, empty, "succeeded", 0)
+    blocked = files.issue(api, ids, "download", "welcome.txt")
+    files.request(blocked, expected=503)
+    files.wait_for(api, blocked, "failed", 0)
+
+def partial_download(api, ids, files):
+    payload = bytes(range(256)) * 128
+    (files.root / "partial.bin").write_bytes(payload)
+    grant = files.issue(api, ids, "download", "partial.bin")
+    headers = {"Authorization": "Bearer " + grant["ticket"], "Origin": "https://localhost:5173"}
+    with closing(files.connection()) as conn:
+        conn.request("GET", files.route(grant), headers=headers)
+        reply = conn.getresponse()
+        if (reply.status != 200 or reply.getheader("Content-Length") != str(len(payload))
+                or reply.getheader("Content-Type") != "application/octet-stream"
+                or reply.getheader("X-DN7-Transfer-Id") != grant["transfer_id"]
+                or reply.read(len(payload) + 1) != payload[:4096]):
+            raise RuntimeError("download must stop exactly at the last funded byte")
+    files.wait_for(api, grant, "failed", 4096)

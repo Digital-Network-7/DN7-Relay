@@ -191,17 +191,19 @@ async fn download(
         yield_now().await;
         web.download(log.grant.transfer_id, 0).await?;
     } else {
-        web.download(log.grant.transfer_id, size).await?;
+        // Check before reading payload, then obtain the actual reservation
+        // before committing HTTP success. Other writers may race this check.
+        task.check_payload()?;
         loop {
             yield_now().await;
             let block = file.read(file.block_limit()).await?;
             let n = block.len();
             if log.confirmed + n as u64 == size {
                 file.finish().await?;
-                send_block(web, task, log, &block).await?;
+                send_block(web, task, log, &block, size).await?;
                 break;
             }
-            send_block(web, task, log, &block).await?;
+            send_block(web, task, log, &block, size).await?;
             log.checkpoint().await?;
         }
     }
@@ -214,6 +216,7 @@ async fn send_block(
     task: &Task,
     log: &mut Progress,
     mut data: &[u8],
+    size: u64,
 ) -> Outcome<()> {
     while !data.is_empty() {
         yield_now().await;
@@ -221,6 +224,11 @@ async fn send_block(
             .schedule(Direction::Download, Traffic::File, data.len())
             .await?;
         let (part, remaining) = data.split_at(charge.bytes());
+        if log.confirmed == 0 {
+            // Header failure drops an unstarted reservation. Only binary
+            // payload is metered, even on cancellation or revocation.
+            web.download(log.grant.transfer_id, size).await?;
+        }
         charge.start()?;
         web.send(part).await?;
         charge.confirm_all()?;
