@@ -247,7 +247,7 @@ async fn attach(
 ) -> Result<TerminalSocket> {
     // The issuer cannot override the deployment's terminal destination.
     if !cfg.permits(&issued.relay_url)
-        || issued.expires_at.unix_millis() <= chrono::Utc::now().timestamp_millis()
+        || issued.expires_at <= dn7_relay_lab::timestamp_after(Duration::ZERO)?
     {
         return Err("unapproved or expired assignment".into());
     }

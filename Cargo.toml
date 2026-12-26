@@ -29,7 +29,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 thiserror = "2"
 ring = "0.17"
-chrono = "0.4"
 rcgen = { version = "0.14", default-features = false, features = ["ring","crypto","pem"] }
 
 [workspace.lints.rust]

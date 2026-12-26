@@ -18,7 +18,6 @@ dn7-protocol.workspace = true
 uuid.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-chrono.workspace = true
 ring.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true

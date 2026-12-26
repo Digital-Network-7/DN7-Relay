@@ -8,10 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::Utc;
 use dn7_protocol::{
     ErrorCode, ErrorPayload,
-    types::{RelayId, SequenceNumber, SessionId, SessionLeaseId, TerminalSize, UtcTimestamp},
+    types::{RelayId, SequenceNumber, SessionId, SessionLeaseId, TerminalSize},
     v1::{
         Correlated, Failure, Reason,
         control::{
@@ -175,9 +174,7 @@ impl Issuer {
         now: Instant,
     ) -> Result<(Issued, hmac::Tag, Instant), IssueError> {
         let until = now.checked_add(TICKET_TTL).ok_or(IssueError::Unavailable)?;
-        let expires_at =
-            UtcTimestamp::from_unix_millis((Utc::now() + TICKET_TTL).timestamp_millis())
-                .map_err(|_| IssueError::Unavailable)?;
+        let expires_at = crate::timestamp_after(TICKET_TTL).map_err(|_| IssueError::Unavailable)?;
         // Independent random values, never derived from the session or operation key.
         let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let tag = hmac::sign(&self.ticket_key, secret.as_bytes());

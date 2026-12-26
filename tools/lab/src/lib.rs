@@ -18,6 +18,16 @@ pub fn arguments() -> Result<(std::path::PathBuf, Option<openssh::Fixture>)> {
 use dn7_relay::{Result, config::Settings};
 use std::{net::SocketAddr, path::Path};
 
+/// Convert lab ticket dates at millisecond precision without a local timezone.
+pub fn timestamp_after(duration: std::time::Duration) -> Result<dn7_protocol::types::UtcTimestamp> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let time = SystemTime::now()
+        .checked_add(duration)
+        .ok_or("invalid expiry")?;
+    let ms = i64::try_from(time.duration_since(UNIX_EPOCH)?.as_millis())?;
+    Ok(dn7_protocol::types::UtcTimestamp::from_unix_millis(ms)?)
+}
+
 pub const WEB_ORIGIN: &str = "https://localhost:5173";
 
 pub fn lab_settings(dir: &Path) -> Result<(Settings, SocketAddr)> {
