@@ -343,6 +343,75 @@ async fn a_late_receipt_updates_the_final_before_return() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn held_tasks_at_capacity_block_only_new_joins_on_that_share() {
+    let mut lab = Lab::start().await;
+    let owner = lab.open(Kind::Terminal).await;
+    let mut last = None;
+    for _ in 0..255 {
+        let task = lab.open(Kind::Upload).await;
+        let mut write = task.schedule(Side::Upload, Traffic::File, 1).await.unwrap();
+        last = Some(write.start().unwrap());
+        drop(write);
+        drop(task);
+        let report = lab.report().await;
+        assert!(report.final_report);
+        assert_eq!(report.unknown_up.get(), 1);
+    }
+
+    // A grant binds a new task on Server. Refuse before asking for one
+    // when its evidence would not fit, even with only one live writer.
+    let books = lab.books.clone();
+    let reference = lab.grant.budget_ref.clone();
+    let mut pending = tokio::spawn(async move {
+        books
+            .authorize(&reference, Uuid::new_v4(), Kind::Upload)
+            .await
+    });
+    let acquired = tokio::select! {
+        result=&mut pending=>{
+            assert!(result.unwrap().is_err());
+            false
+        }
+        q=next(&mut lab.io)=>{
+            lab.issue(q).await;
+            assert!(pending.await.unwrap().is_err());
+            true
+        }
+    };
+    assert!(
+        lab.books.admits(),
+        "one full account stopped the controller"
+    );
+    assert!(!acquired, "the extra task was bound on Server");
+    assert_eq!(lab.books.totals().unwrap().upload.unknown, 255);
+    write(&owner, Side::Download, 1, false).await;
+
+    last.unwrap()
+        .reconcile(usage::Proof {
+            confirmed: 1,
+            unknown: 0,
+        })
+        .unwrap();
+    let corrected = lab.report().await;
+    assert_eq!((corrected.sequence.get(), corrected.up.get()), (2, 1));
+    drop(lab.open(Kind::Upload).await);
+    assert_eq!(lab.report().await.up.get(), 0);
+
+    lab.grant.budget_ref = "independent".into();
+    lab.grant.scope.allocation_id = fresh().into();
+    let other = lab.open(Kind::Terminal).await;
+    write(&other, Side::Upload, 2, true).await;
+    drop(other);
+    assert_eq!(lab.report().await.up.get(), 2);
+    assert_eq!(lab.returned().await.unused_high.get(), 5);
+    drop(owner);
+    assert_eq!(lab.report().await.down.get(), 1);
+    let books = lab.books.clone();
+    lab.end().await;
+    assert_eq!(books.totals().unwrap().upload.unknown, 254);
+}
+
+#[tokio::test(start_paused = true)]
 async fn denial_of_an_individual_report_freezes_only_that_owner() {
     let mut lab = Lab::start().await;
     let a = lab.open(Kind::Terminal).await;

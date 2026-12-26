@@ -12,7 +12,7 @@ use crate::metering::{Client, Lease};
 pub(crate) use evidence::Evidence;
 use pacing::{Access, Traffic};
 const MAX_WRITE: usize = 64 * 1024;
-const MAX_TASKS: usize = 256;
+pub(crate) const MAX_TASKS: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Direction {

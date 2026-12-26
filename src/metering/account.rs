@@ -4,7 +4,7 @@ use super::{Intent, Lease, wire};
 use crate::{
     Result,
     usage::{
-        Evidence, Ledger, LocalBooks, Totals,
+        Evidence, Ledger, LocalBooks, MAX_TASKS, Totals,
         pacing::{Rate, Share},
     },
 };
@@ -134,6 +134,9 @@ impl Account {
         self.grant = grant;
         Ok(())
     }
+    pub(super) fn can_attach(&self, id: TaskId) -> bool {
+        self.tasks.len() < MAX_TASKS && self.count < u32::MAX && !self.tasks.contains_key(&id)
+    }
     pub(super) fn attach(
         &mut self,
         pool: &LocalBooks,
@@ -146,10 +149,7 @@ impl Account {
             reference,
             send,
         } = intent;
-        if self.tasks.contains_key(&id)
-            || self.tasks.len() >= 256
-            || self.grant.budget_ref != reference
-        {
+        if !self.can_attach(id) || self.grant.budget_ref != reference {
             return Err("inconsistent metering task".into());
         }
         let evidence = Evidence::new(self.lease.clone(), signal);

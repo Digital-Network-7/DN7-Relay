@@ -94,6 +94,8 @@ The role establishes an independent TLS 1.3 connection before serving business t
 
 The [controller](src/metering/driver.rs) submits cumulative per-task evidence at 15-second intervals and on completion. Replies must echo the committed data. An ambiguous final write stays reserved. Late proof may narrow the unknown portion before retirement. When all attached tasks finish, the role normally waits 500 ms for reuse and returns only a fully reconciled share. It observes a further 250 ms burst cooldown. A refused settlement fences that budget. During shutdown the meter allows up to ten additional seconds for outstanding evidence. The Server journal survives Relay loss. Recovery of unresolved holds requires separate reconciliation.
 
+Each share tracks up to 256 tasks, including finished tasks with unresolved writes. At capacity Relay rejects new joins to that share before requesting another grant. Existing tasks, late receipts and other accounts continue normally.
+
 Only logical application bytes enter personal usage. The provider's physical traffic, accounting latency and independent operator safety margin require separate inputs. The local forwarding counter does not estimate an ISP bill or authorize a production rollout.
 
 ## SFTP operations

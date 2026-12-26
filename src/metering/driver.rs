@@ -103,6 +103,11 @@ impl Entry {
             }
             if a.lease.check().is_err() {
                 self.wait.clear();
+            } else {
+                // Acquire binds a task on Server. Keep a slot for every
+                // unresolved proof and decline excess joins before the RPC.
+                // The per-account busy flag serializes admission and reports.
+                self.wait.retain(|intent| a.can_attach(intent.id));
             }
             if a.empty() && self.wait.is_empty() {
                 if closing || now >= a.idle() || a.lease.check().is_err() {
