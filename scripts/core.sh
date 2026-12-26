@@ -74,6 +74,10 @@ check_tag() {
         fail "policy revision is absent from fetched main history"
     git -C "$1" cat-file -e "$policy:crates/dn7-policy/src/lib.rs" ||
         fail "missing policy library"
+    git -C "$1" cat-file -e "$policy:crates/dn7-policy/src/accept.rs" ||
+        fail "missing listener policy"
+    git -C "$1" cat-file -e "$policy:crates/dn7-policy/src/ssh.rs" ||
+        fail "missing managed username policy"
     git -C "$1" cat-file -e "$policy:scripts/audit.py" ||
         fail "missing dependency audit policy"
     git -C "$1" cat-file -e "$policy:crates/dn7-protocol/src/network/v1.rs" ||
@@ -135,7 +139,7 @@ if [ "$1" = prepare ]; then
     fi
 fi
 check_tree "$core"
-sh "$core/scripts/check-consumer.sh" "$policy" "$core" Cargo.toml workspace.dependencies dn7-protocol dn7-policy
+sh "$core/scripts/check-consumer.sh" "$policy" "$core" Cargo.toml workspace.dependencies dn7-protocol dn7-policy+identity+accept
 if [ "$1" = path ]; then
     (cd "$core" && pwd -P)
     exit 0

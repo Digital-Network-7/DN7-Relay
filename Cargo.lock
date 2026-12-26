@@ -547,6 +547,7 @@ name = "dn7-policy"
 version = "0.1.0"
 dependencies = [
  "dn7-types",
+ "libc",
  "serde",
  "thiserror",
  "x509-parser",
