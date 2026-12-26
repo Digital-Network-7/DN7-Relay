@@ -91,7 +91,7 @@ jobs:
       - name: Check account, terminal and independent SFTP paths
         if: matrix.toolchain == 'pinned' && matrix.os == 'ubuntu-latest'
         env:
-          SERVER_REV: a5eb1f5dc2005b87c9afd51ef7b4f61238c6c12ca0968519ff923ace8f3a2117
+          SERVER_REV: 8c18a3fb560db2bcf4400c825f11237bb709c11cf84c90632e4f8a6fe2189ce4
         run: |
           set -eu
           staging=$(mktemp -d "$RUNNER_TEMP/dn7-server.XXXXXXXX")
