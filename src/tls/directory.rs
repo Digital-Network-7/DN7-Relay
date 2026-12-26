@@ -17,10 +17,8 @@ use std::{
 // Pinning and WebPKI authentication are mandatory. The client label is an
 // additional provisioning check, so swapping two valid files fails at boot.
 pub(crate) fn check_label(leaf: &CertificateDer<'_>, expected: &str) -> Result<()> {
-    let (_, certificate) = x509_parser::parse_x509_certificate(leaf)?;
-    let mut names = certificate.subject().iter_common_name();
-    if names.next().and_then(|name| name.as_str().ok()) != Some(expected) || names.next().is_some()
-    {
+    let certificate = dn7_policy::identity::parse(leaf).ok_or("invalid private certificate")?;
+    if !dn7_policy::identity::has_label(&certificate, expected) {
         return Err("unexpected private client label".into());
     }
     Ok(())
@@ -98,8 +96,8 @@ impl<'a> Directory<'a> {
         let mut role = Directory::open(other)?;
         for name in files {
             let bytes = role.bytes(name)?;
-            let (left, cert) = x509_parser::parse_x509_certificate(&bytes)?;
-            if !left.is_empty() || self.public_keys.contains(cert.public_key().raw) {
+            let cert = dn7_policy::identity::parse(&bytes).ok_or("invalid certificate")?;
+            if self.public_keys.contains(cert.public_key().raw) {
                 return Err("shared or ambiguous role key".into());
             }
         }

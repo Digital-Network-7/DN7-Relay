@@ -1,97 +1,68 @@
 //! Connection lifetimes never outlast the certificate period, even after
 //! a wall clock adjustment. rustls still authenticates each handshake.
 use crate::Result;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+pub(crate) use dn7_policy::identity::Role;
+use dn7_policy::{
+    identity,
+    lifetime::{self, unix_seconds},
+};
+use std::time::{Duration, SystemTime};
 use tokio::time::{Instant, sleep_until};
-use x509_parser::prelude::X509Certificate;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Role {
-    Root,
-    Client,
-    Server,
-}
 
 #[derive(Clone, Copy)]
-pub(crate) struct Window {
-    start: SystemTime,
-    end: SystemTime,
-    deadline: Instant,
-}
+pub(crate) struct Window(lifetime::Window);
 
 fn date(t: i64) -> Result<SystemTime> {
-    UNIX_EPOCH
-        .checked_add(Duration::from_secs(t.max(0) as u64))
-        .ok_or("invalid certificate dates".into())
+    Ok(unix_seconds(t.max(0) as u64)?)
 }
 impl Window {
     #[cfg(test)]
     pub(crate) fn for_duration(lifetime: Duration) -> Self {
-        Self {
-            start: UNIX_EPOCH,
-            end: SystemTime::now() + lifetime,
-            deadline: Instant::now() + lifetime,
-        }
+        let mono = Instant::now();
+        let wall = SystemTime::now();
+        Self(
+            lifetime::Window::at(
+                SystemTime::UNIX_EPOCH,
+                wall + lifetime,
+                mono.into_std(),
+                wall,
+            )
+            .unwrap(),
+        )
     }
     pub(crate) fn read(der: &[u8], role: Role) -> Result<(Self, Vec<u8>)> {
-        let (rest, cert) = x509_parser::parse_x509_certificate(der)?;
-        if !rest.is_empty() || !exact_role(&cert, role)? {
+        let cert = identity::parse(der).ok_or("invalid TLS certificate")?;
+        if !identity::has_role(&cert, role) {
             return Err("unapproved TLS role".into());
         }
         let start = date(cert.validity().not_before.timestamp())?;
         let end = date(cert.validity().not_after.timestamp())?;
-        let now = Instant::now();
-        let remaining = end.duration_since(SystemTime::now())?;
-        let deadline = now
-            .checked_add(remaining)
-            .ok_or("certificate lifetime overflow")?;
-        let window = Self {
+        let window = Self(lifetime::Window::at(
             start,
             end,
-            deadline,
-        };
+            Instant::now().into_std(),
+            SystemTime::now(),
+        )?);
         if !window.live() {
             return Err("inactive TLS identity".into());
         }
         Ok((window, cert.public_key().raw.to_vec()))
     }
     pub(crate) fn intersect(self, other: Self) -> Self {
-        Self {
-            start: self.start.max(other.start),
-            end: self.end.min(other.end),
-            deadline: self.deadline.min(other.deadline),
-        }
+        Self(self.0.intersect(other.0))
     }
     fn within(self, now: Instant, wall: SystemTime) -> bool {
-        now < self.deadline && wall >= self.start && wall < self.end
+        self.0.contains(now.into_std(), wall)
     }
     pub(crate) fn live(self) -> bool {
         self.within(Instant::now(), SystemTime::now())
     }
     pub(crate) async fn expired(self) {
+        let deadline = Instant::from_std(self.0.deadline());
         while self.live() {
-            sleep_until(self.deadline.min(Instant::now() + Duration::from_secs(1))).await
+            sleep_until(deadline.min(Instant::now() + Duration::from_secs(1))).await
         }
     }
-}
-
-fn exact_role(cert: &X509Certificate<'_>, role: Role) -> Result<bool> {
-    if role == Role::Root {
-        return Ok(cert.is_ca());
-    }
-    let Some(ext) = cert.extended_key_usage()? else {
-        return Ok(false);
-    };
-    let usage = ext.value;
-    Ok(!cert.is_ca()
-        && !usage.any
-        && !usage.code_signing
-        && !usage.email_protection
-        && !usage.time_stamping
-        && !usage.ocsp_signing
-        && usage.other.is_empty()
-        && usage.server_auth == (role == Role::Server)
-        && usage.client_auth == (role == Role::Client))
 }
 
 #[cfg(test)]
@@ -101,22 +72,26 @@ mod tests {
     async fn the_earliest_constraint_wins_after_wall_clock_changes() {
         let now = Instant::now();
         let wall = SystemTime::now();
-        let late = Window {
-            start: wall - Duration::from_secs(1),
-            end: wall + Duration::from_secs(100),
-            deadline: now + Duration::from_secs(100),
+        let window = |before, after| {
+            Window(
+                lifetime::Window::at(
+                    wall - Duration::from_secs(before),
+                    wall + Duration::from_secs(after),
+                    now.into_std(),
+                    wall,
+                )
+                .unwrap(),
+            )
         };
-        let early = Window {
-            start: wall - Duration::from_secs(2),
-            end: wall + Duration::from_secs(8),
-            deadline: now + Duration::from_secs(8),
-        };
+        let late = window(1, 100);
+        let early = window(2, 8);
+        let deadline = now + Duration::from_secs(8);
         let valid = late.intersect(early);
         assert!(valid.within(now, wall));
-        assert!(!valid.within(now, early.end));
-        assert!(!valid.within(now, early.start));
-        assert!(!valid.within(early.deadline, wall));
+        assert!(!valid.within(now, early.0.end()));
+        assert!(!valid.within(now, early.0.start()));
+        assert!(!valid.within(deadline, wall));
         valid.expired().await;
-        assert_eq!(Instant::now(), early.deadline);
+        assert_eq!(Instant::now(), deadline);
     }
 }
