@@ -10,7 +10,7 @@ use std::{
     fs::{self, DirBuilder},
     os::unix::{
         ffi::OsStringExt,
-        fs::{DirBuilderExt, symlink},
+        fs::{DirBuilderExt, PermissionsExt, symlink},
     },
     path::{Path, PathBuf},
     process::Stdio,
@@ -451,6 +451,25 @@ async fn reject_unsafe_components_parent_swap_and_invalid_utf8_without_lossy_loo
         let g = root.grant(Operation::List, "", 0);
         assert!(root.session(&g).await.list().await.is_err());
     }
+}
+
+#[tokio::test]
+async fn changed_private_metadata_never_authorizes_publication_or_removal() {
+    let root = Fixture::new();
+    let grant = root.grant(Operation::Upload, "untouched", 3);
+    let mut upload = root.stage(&grant, b"new").await;
+    let temp = root.only_staging_file();
+    fs::set_permissions(&temp, fs::Permissions::from_mode(0o400)).unwrap();
+    assert_eq!(
+        upload.publish(&commit(&grant)).await,
+        Err(FileError::UnsafeEntry)
+    );
+    assert_eq!(upload.publish(&commit(&grant)).await, Err(FileError::Order));
+    // A later matching size and mode cannot restore the original proof.
+    fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(upload.cleanup().await.is_err());
+    assert!(!root.root.join("untouched").exists());
+    assert_eq!(fs::read(temp).unwrap(), b"new");
 }
 
 #[tokio::test]

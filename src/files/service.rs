@@ -309,13 +309,18 @@ async fn upload(
         }
         return Err(fault);
     }
+    commit(file, log).await
+}
+
+pub(super) async fn commit(mut file: Upload, log: &mut Progress) -> Outcome<()> {
     let ack = log.record(Phase::Committing).await?;
     yield_now().await;
-    let publication = file.publish(&ack).await?;
-    let phase = match publication {
-        Publication::Published => Phase::Succeeded,
-        Publication::Refused => Phase::Failed,
-        Publication::Uncertain => Phase::Uncertain,
+    let phase = match file.publish(&ack).await {
+        Ok(Publication::Published) => Phase::Succeeded,
+        Ok(Publication::Refused) => Phase::Failed,
+        Ok(Publication::Uncertain) => Phase::Uncertain,
+        Err(_) if file.not_sent() => Phase::Failed,
+        Err(error) => return Err(error.into()),
     };
     if phase != Phase::Uncertain {
         log.cleanup_if_authorized(file.cleanup()).await;

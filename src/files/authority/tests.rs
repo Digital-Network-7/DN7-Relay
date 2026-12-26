@@ -6,6 +6,8 @@ use tokio::{io::DuplexStream, time::advance};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message as Frame};
 use wire::Renewed;
 
+mod publication;
+
 type Peer = WebSocketStream<DuplexStream>;
 fn grant() -> Grant {
     let Body::Granted(g) = wire::decode_control(

@@ -45,6 +45,38 @@ impl From<RemoteError> for FileError {
     }
 }
 
+// Preserve definitive replies until the caller knows which side of the
+// hardlink boundary it is on. Do not retain paths or remote diagnostics.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckError {
+    Unsafe,
+    Missing,
+    Refused,
+    Unknown,
+}
+type Checked<T> = std::result::Result<T, CheckError>;
+impl From<RemoteError> for CheckError {
+    fn from(error: RemoteError) -> Self {
+        let RemoteError::Status(status) = error else {
+            return Self::Unknown;
+        };
+        match status.status_code {
+            StatusCode::NoSuchFile => Self::Missing,
+            StatusCode::PermissionDenied | StatusCode::OpUnsupported => Self::Refused,
+            // russh-sftp also maps unrecognized numeric codes to Failure.
+            _ => Self::Unknown,
+        }
+    }
+}
+impl From<CheckError> for FileError {
+    fn from(error: CheckError) -> Self {
+        match error {
+            CheckError::Unsafe => Self::UnsafeEntry,
+            _ => Self::Remote,
+        }
+    }
+}
+
 fn staging_suffix(suffix: &str) -> bool {
     let Some((id, rest)) = suffix.split_at_checked(uuid::fmt::Hyphenated::LENGTH) else {
         return false;
@@ -170,18 +202,18 @@ impl Remote {
         Ok(root)
     }
 
-    async fn exact(&self, path: &str, expected: &str) -> Result<()> {
+    async fn exact(&self, path: &str, expected: &str) -> Checked<()> {
         let result = self.io.realpath(path).await?;
         if result.files.len() != 1 || result.files[0].filename.as_bytes() != expected.as_bytes() {
-            return Err(FileError::UnsafeEntry);
+            return Err(CheckError::Unsafe);
         }
         Ok(())
     }
 
-    async fn directory(&self, path: &str) -> Result<()> {
+    async fn directory(&self, path: &str) -> Checked<()> {
         let attrs = self.io.lstat(path).await?.attrs;
         if !attrs.is_dir() || attrs.permissions.is_none_or(|mode| mode & 0o022 != 0) {
-            return Err(FileError::UnsafeEntry);
+            return Err(CheckError::Unsafe);
         }
         self.exact(path, path).await
     }
@@ -190,7 +222,7 @@ impl Remote {
         format!("{}/{}", parent.trim_end_matches('/'), entry)
     }
 
-    async fn resolve(&self, path: &Path, directory: bool) -> Result<String> {
+    async fn resolve(&self, path: &Path, directory: bool) -> Checked<String> {
         self.directory(&self.base).await?;
         let mut current = self.base.clone();
         let mut parts = path.parts().peekable();
@@ -203,10 +235,10 @@ impl Remote {
         Ok(current)
     }
 
-    async fn regular(&self, path: &str) -> Result<FileAttributes> {
+    async fn regular(&self, path: &str) -> Checked<FileAttributes> {
         let attrs = self.io.lstat(path).await?.attrs;
         if !attrs.is_regular() || attrs.size.is_none() {
-            return Err(FileError::UnsafeEntry);
+            return Err(CheckError::Unsafe);
         }
         self.exact(path, path).await?;
         Ok(attrs)
@@ -345,6 +377,7 @@ impl FileSession {
             target,
             handle: Some(handle),
             offset: 0,
+            staged: None,
             state: UploadState::Writing,
         })
     }
@@ -430,7 +463,30 @@ enum UploadState {
     Writing,
     Interrupted,
     Staged,
+    Checking,
+    NotSent { may_recheck: bool },
     Publication(Publication),
+}
+
+// SFTP v3 exposes no stable file ID. Require agreement between the
+// exclusive handle and the closed path, under the confined, single-writer
+// namespace required by the adapter. Size is checked against offset too.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Staged {
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    modified: u32,
+}
+impl Staged {
+    fn read(attrs: &FileAttributes) -> Option<Self> {
+        Some(Self {
+            uid: attrs.uid?,
+            gid: attrs.gid?,
+            mode: attrs.permissions?,
+            modified: attrs.mtime?,
+        })
+    }
 }
 
 pub struct Upload {
@@ -440,6 +496,7 @@ pub struct Upload {
     target: String,
     handle: Option<SftpHandle>,
     offset: u64,
+    staged: Option<Staged>,
     state: UploadState,
 }
 
@@ -468,13 +525,16 @@ impl Upload {
         Ok(())
     }
 
-    async fn verify_temp(&self) -> Result<()> {
+    async fn verify_temp(&self) -> Checked<Option<Staged>> {
         let attrs = self.remote.regular(&self.temp).await?;
-        if attrs.size != Some(self.offset) || attrs.permissions.is_none_or(|mode| mode & 0o077 != 0)
+        let evidence = Staged::read(&attrs);
+        if attrs.size != Some(self.offset)
+            || attrs.permissions.is_none_or(|mode| mode & 0o077 != 0)
+            || (self.staged.is_some() && self.staged != evidence)
         {
-            return Err(FileError::UnsafeEntry);
+            return Err(CheckError::Unsafe);
         }
-        Ok(())
+        Ok(evidence)
     }
 
     /// Complete the remote staging file, including successful close. Once
@@ -497,9 +557,30 @@ impl Upload {
         }
         let handle = self.handle.take().ok_or(FileError::Order)?;
         self.remote.io.close(handle).await?;
-        self.verify_temp().await?;
+        let closed = self.verify_temp().await?;
+        if let Some(handle) = Staged::read(&attrs)
+            && let Some(path) = closed
+        {
+            if handle != path {
+                self.state = UploadState::NotSent { may_recheck: false };
+                return Err(FileError::UnsafeEntry);
+            }
+            self.staged = Some(path);
+        }
         self.state = UploadState::Staged;
         Ok(())
+    }
+
+    async fn check_paths(&self) -> Checked<()> {
+        if self.remote.resolve(&self.grant.path, false).await? != self.target {
+            return Err(CheckError::Unsafe);
+        }
+        self.verify_temp().await?;
+        Ok(())
+    }
+
+    pub(super) fn not_sent(&self) -> bool {
+        matches!(self.state, UploadState::NotSent { .. })
     }
 
     /// Invoke only after persisting and acknowledging commit intent. Verify
@@ -517,11 +598,17 @@ impl Upload {
         {
             return Err(FileError::Denied);
         }
-        self.state = UploadState::Interrupted;
-        if self.remote.resolve(&self.grant.path, false).await? != self.target {
-            return Err(FileError::UnsafeEntry);
+        self.state = UploadState::Checking;
+        if let Err(error) = self.check_paths().await {
+            if error != CheckError::Unknown {
+                // Missing or changed paths cannot regain ownership just
+                // because a later lookup happens to return the same name.
+                self.state = UploadState::NotSent {
+                    may_recheck: error == CheckError::Refused && self.staged.is_some(),
+                };
+            }
+            return Err(error.into());
         }
-        self.verify_temp().await?;
         self.state = UploadState::Publication(Publication::Uncertain);
         let outcome = match self
             .remote
@@ -550,14 +637,18 @@ impl Upload {
     /// Best effort, only on this live authenticated connection and under
     /// current authorization. Never remove the destination or follow a link.
     pub async fn cleanup(mut self) -> Result<()> {
-        if self.state == UploadState::Publication(Publication::Uncertain) {
+        if matches!(
+            self.state,
+            UploadState::Checking
+                | UploadState::NotSent { may_recheck: false }
+                | UploadState::Publication(Publication::Uncertain)
+        ) {
             return Err(FileError::Order);
         }
         if let Some(handle) = self.handle.take() {
             self.remote.io.close(handle).await?;
         }
-        self.remote.resolve(&self.grant.path, false).await?;
-        self.verify_temp().await?;
+        self.check_paths().await?;
         self.remote.io.remove(self.temp).await?;
         Ok(())
     }
