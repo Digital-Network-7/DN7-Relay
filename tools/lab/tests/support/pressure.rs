@@ -358,6 +358,16 @@ async fn alternating_one_byte_inputs_and_resizes_exhaust_only_this_command_queue
     assert_eq!(rig.target.state.released.load(SeqCst), 2);
 }
 
+// Exercise the native Pong path without granting output credit or
+// resetting the application's absolute deadline.
+async fn answer_probe(socket: &mut Socket) {
+    let Some(Ok(Message::Ping(payload))) = socket.next().await else {
+        panic!("expected one WebSocket liveness probe before the stall limit")
+    };
+    assert_eq!(payload.len(), 16);
+    socket.flush().await.unwrap();
+}
+
 #[tokio::test]
 async fn real_stall_deadline_covers_both_directions_and_keeps_control_live() {
     // A real monotonic clock exercises control heartbeats and renewal while
@@ -385,9 +395,12 @@ async fn real_stall_deadline_covers_both_directions_and_keeps_control_live() {
             }
         }
         let now = Instant::now();
-        let next = timeout(Duration::from_secs(38), socket.next())
-            .await
-            .unwrap();
+        let next = timeout(Duration::from_secs(38), async {
+            answer_probe(&mut socket).await;
+            socket.next().await
+        })
+        .await
+        .unwrap();
         let Some(Ok(Message::Text(raw))) = next else {
             panic!("expected terminal error")
         };
@@ -470,7 +483,11 @@ async fn paced_input_keeps_renewing_while_waiting_longer_than_the_writer_stall_l
         .send(Message::binary(vec![1; MAX_BINARY_BYTES]))
         .await
         .unwrap();
-    timeout(Duration::from_secs(42), clear).await.unwrap();
+    timeout(Duration::from_secs(42), async {
+        tokio::join!(clear, answer_probe(&mut socket));
+    })
+    .await
+    .unwrap();
     timeout(Duration::from_secs(2), rig.target.state.blocked.notified())
         .await
         .unwrap();

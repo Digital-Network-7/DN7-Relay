@@ -365,6 +365,47 @@ async fn fatal_error(fault: Fault) {
 }
 
 #[tokio::test]
+async fn idle_terminal_requires_its_own_pong_across_lease_renewals() {
+    let rig = Rig::start(Fault::None, Duration::from_secs(12)).await;
+    let (mut idle, _) = rig.open(&rig.ticket("idle")).await;
+    let (mut lost, _) = rig.open(&rig.ticket("lost")).await;
+    assert!(matches!(event(&mut idle).await, Reply::Ready(_)));
+    assert!(matches!(event(&mut lost).await, Reply::Ready(_)));
+    let start = Instant::now();
+
+    // Polling a client automatically queues a Pong. Keep the broken
+    // receiver unread, but replay the healthy connection's answers on it.
+    let mut previous = None;
+    for _ in 0..2 {
+        let Some(Ok(Message::Ping(nonce))) =
+            timeout(Duration::from_secs(31), idle.next()).await.unwrap()
+        else {
+            panic!("expected terminal liveness probe");
+        };
+        assert_eq!(nonce.len(), 16);
+        assert_ne!(previous.as_ref(), Some(&nonce));
+        idle.flush().await.unwrap();
+        lost.send(Message::Pong(nonce.clone())).await.unwrap();
+        lost.send(Message::Ping(nonce.clone())).await.unwrap();
+        previous = Some(nonce);
+        assert_eq!(rig.state("lost"), SessionState::Ready);
+    }
+    timeout(Duration::from_secs(12), async {
+        while rig.state("lost") == SessionState::Ready {
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(start.elapsed() >= Duration::from_secs(54));
+    assert_eq!(rig.state("lost"), SessionState::Failed);
+    assert_eq!(rig.counts(), (2, 2, 1));
+    assert_eq!(rig.state("idle"), SessionState::Ready);
+    close(&mut idle).await;
+    assert_eq!(rig.counts(), (2, 2, 2));
+}
+
+#[tokio::test]
 async fn periodic_renewal_survives_original_expiry() {
     let rig = Rig::start(Fault::None, Duration::from_millis(1200)).await;
     let (mut client, _) = rig.open(&rig.ticket("renew")).await;

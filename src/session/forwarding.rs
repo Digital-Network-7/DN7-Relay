@@ -1,5 +1,6 @@
 //! One owner serializes Core transitions. No spawned task can keep writing
 //! to the user or SSH after its owner is dropped.
+mod peer;
 use super::*;
 use crate::usage::{Direction, Reservation, pacing::Traffic as Lane};
 use bytes::Bytes;
@@ -144,18 +145,28 @@ async fn write_input<W: PtyWriter>(
     Ok((writer, bytes))
 }
 
-async fn write_output(
-    mut out: Out,
-    data: Bytes,
-    mut reservation: Reservation,
-) -> Outcome<(Out, usize)> {
+enum Delivery {
+    Data(Bytes, Reservation),
+    Ping(Bytes),
+}
+
+async fn write_output(mut out: Out, item: Delivery) -> Outcome<(Out, Option<usize>)> {
+    let (data, mut reservation) = match item {
+        Delivery::Ping(payload) => {
+            out.send(Message::Ping(payload))
+                .await
+                .map_err(|_| RelayUnavailable)?;
+            return Ok((out, None));
+        }
+        Delivery::Data(data, reservation) => (data, reservation),
+    };
     let len = data.len();
     reservation.start().map_err(|_| RelayUnavailable)?;
     out.send(Message::Binary(data))
         .await
         .map_err(|_| RelayUnavailable)?;
     reservation.confirm_all().map_err(|_| RelayUnavailable)?;
-    Ok((out, len))
+    Ok((out, Some(len)))
 }
 
 struct Renewal {
@@ -209,7 +220,12 @@ enum Traffic {
 }
 
 impl Owner {
-    fn client_frame(&mut self, msg: Message, queue: &mut InputQueue) -> Outcome<()> {
+    fn client_frame(
+        &mut self,
+        msg: Message,
+        queue: &mut InputQueue,
+        peer: &mut peer::Peer,
+    ) -> Outcome<()> {
         match msg {
             Message::Text(body) => {
                 let msg =
@@ -233,7 +249,8 @@ impl Owner {
                     })?;
                 queue.data(&data)?;
             }
-            Message::Binary(_) | Message::Ping(_) | Message::Pong(_) => {}
+            Message::Pong(data) => peer.pong(&data, Instant::now())?,
+            Message::Binary(_) | Message::Ping(_) => {}
             _ => return Err(ProtocolInvalidState),
         }
         Ok(())
@@ -252,6 +269,7 @@ impl Owner {
         } = pty;
         let mut writer = Some(writer);
         let mut queue = InputQueue::default();
+        let mut peer = peer::Peer::new(Instant::now());
         let drain = self.drain.clone();
         let end = drain.deadline();
         tokio::pin!(end);
@@ -333,6 +351,10 @@ impl Owner {
                 _ = sleep_until(stall.unwrap_or(self.deadline)), if stall.is_some() => {
                     return Err(ErrorCode::TerminalSlowConsumer);
                 }
+                _ = sleep_until(peer.alarm(to_web.is_empty())) => {
+                    let ping = peer.challenge(Instant::now())?;
+                    to_web.push(write_output(out.take().ok_or(ProtocolInvalidState)?,Delivery::Ping(ping)));
+                }
                 Some(renewal) = renewals.next(), if !renewals.is_empty() => {
                     self.check()?;
                     self.grant.as_mut().ok_or(AuthInvalidGrant)?.complete(renewal)?;
@@ -346,7 +368,9 @@ impl Owner {
                 Some(result) = to_web.next(), if !to_web.is_empty() => {
                     let (sink, len) = result?;
                     *out = Some(sink);
-                    self.machine.commit_output(len).map_err(|_| ProtocolInvalidState)?;
+                    if let Some(len) = len {
+                        self.machine.commit_output(len).map_err(|_| ProtocolInvalidState)?;
+                    }
                 }
                 Some(result) = to_ssh.next(), if !to_ssh.is_empty() => {
                     let (sink, len) = result?;
@@ -364,7 +388,7 @@ impl Owner {
                     input_stall=Some(Instant::now()+STALL);
                     to_ssh.push(write_input(writer.take().ok_or(ProtocolInvalidState)?,Input::Data(remainder.split_to(n)),Some(permit)));
                 }
-                Some(permit)=output_budget.next(),if !output_budget.is_empty()=>{
+                Some(permit)=output_budget.next(),if !output_budget.is_empty() && to_web.is_empty()=>{
                     self.check()?;
                     let permit=permit.map_err(|_|RelayUnavailable)?;
                     let n=permit.bytes();
@@ -373,7 +397,7 @@ impl Owner {
                     // once the scheduler has granted this exact slice.
                     self.machine.send_output(n).map_err(|_|ProtocolInvalidState)?;
                     output_stall.get_or_insert_with(||Instant::now()+STALL);
-                    to_web.push(write_output(out.take().ok_or(ProtocolInvalidState)?,early.split_to(n),permit));
+                    to_web.push(write_output(out.take().ok_or(ProtocolInvalidState)?,Delivery::Data(early.split_to(n),permit)));
                 }
                 event = async {
                     // Fair selection between two high-volume data sources.
@@ -389,7 +413,7 @@ impl Owner {
                 } => match event {
                     Traffic::Client(Some(Ok(msg))) => {
                         let previous = self.machine.consumed();
-                        self.client_frame(msg, &mut queue)?;
+                        self.client_frame(msg, &mut queue, &mut peer)?;
                         if self.closing {
                             return Ok(None);
                         }
