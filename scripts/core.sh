@@ -74,6 +74,10 @@ check_tag() {
         fail "policy revision is absent from fetched main history"
     git -C "$1" cat-file -e "$policy:crates/dn7-policy/src/lib.rs" ||
         fail "missing policy library"
+    git -C "$1" cat-file -e "$policy:scripts/audit.py" ||
+        fail "missing dependency audit policy"
+    git -C "$1" cat-file -e "$policy:crates/dn7-protocol/src/network/v1.rs" ||
+        fail "missing network control V1"
     git -C "$1" cat-file -e "$policy:scripts/check-consumer.sh" ||
         fail "missing manifest check"
     git -C "$1" diff --quiet --no-ext-diff "$commit" "$policy" -- \

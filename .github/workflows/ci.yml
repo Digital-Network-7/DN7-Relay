@@ -8,6 +8,30 @@ permissions:
   contents: read
 
 jobs:
+  dependencies:
+    name: RustSec and dependency licenses
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: sh scripts/core.sh prepare
+      - name: Fetch locked packages and RustSec data, then check offline
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          set -eu
+          core="$(sh scripts/core.sh path)"
+          checker="$core/scripts/audit.py"
+          version=$(python3 -B "$checker" --version)
+          cargo fetch --locked
+          cargo install --locked --debug --root "$RUNNER_TEMP/audit" --version "=$version" cargo-deny
+          export PATH="$RUNNER_TEMP/audit/bin:$PATH"
+          cargo deny --config "$core/scripts/deny.toml" --workspace --all-features --locked fetch db
+          python3 -B "$checker"
+          git diff --exit-code -- Cargo.lock
+
   test:
     name: ${{ matrix.os }} / ${{ matrix.toolchain }}
     runs-on: ${{ matrix.os }}
