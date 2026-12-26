@@ -221,17 +221,14 @@ impl Account {
         Ok(())
     }
     pub(super) fn seal(&self, refused: bool) -> Result<bool> {
-        for sample in self.tasks.values() {
-            let expected = if refused {
-                None
-            } else {
-                Some(sample.held.ok_or("unconfirmed task")?)
-            };
-            if !sample.evidence.seal(expected)? {
-                return Ok(false);
-            }
+        if !refused && !self.empty() {
+            return Err("unconfirmed task".into());
         }
-        Ok(true)
+        let tasks = self
+            .tasks
+            .values()
+            .map(|sample| (&sample.evidence, if refused { None } else { sample.held }));
+        Ok(Evidence::seal_all(tasks)?)
     }
     pub(super) fn finished(&self) -> Result<bool> {
         for task in self.tasks.values() {

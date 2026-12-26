@@ -30,15 +30,27 @@ impl Evidence {
         let state = self.status.lock().map_err(|_| Error::Unavailable)?;
         Ok((state.counts, state.finished && state.counts.settled()))
     }
-    // Atomically cut off new proofs only when retiring a frozen ledger.
-    // A correction racing this check must first be sent to the authority.
-    pub(crate) fn seal(&self, expected: Option<Totals>) -> Result<bool> {
-        let mut state = self.status.lock().map_err(|_| Error::Unavailable)?;
-        if !state.finished || !state.counts.settled() || expected.is_some_and(|n| n != state.counts)
-        {
-            return Ok(false);
+    // The single controller visits each distinct task once (at most
+    // MAX_TASKS). Writers lock just their own status after the ledger.
+    // Hold all statuses without touching the ledger or awaiting I/O. A
+    // racing correction must leave every task open for its next report.
+    pub(crate) fn seal_all<'a>(
+        tasks: impl Iterator<Item = (&'a Self, Option<Totals>)>,
+    ) -> Result<bool> {
+        let mut states = Vec::with_capacity(tasks.size_hint().0);
+        for (evidence, expected) in tasks {
+            let state = evidence.status.lock().map_err(|_| Error::Unavailable)?;
+            if !state.finished
+                || !state.counts.settled()
+                || expected.is_some_and(|n| n != state.counts)
+            {
+                return Ok(false);
+            }
+            states.push(state);
         }
-        state.sealed = true;
+        for state in &mut states {
+            state.sealed = true;
+        }
         Ok(true)
     }
     pub(crate) fn finish(&self) {

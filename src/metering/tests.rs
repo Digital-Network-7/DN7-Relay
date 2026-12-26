@@ -80,17 +80,20 @@ struct Lab {
     close: oneshot::Sender<()>,
 }
 impl Lab {
-    async fn start() -> Self {
-        ORIGIN.set(Instant::now());
-        let grant = fixture();
-        let (link, io) = test_peer::<Meter>().await;
-        let events = link.subscribe();
+    fn pool(grant: &wire::Allocation) -> LocalBooks {
         let node = Node {
             rate: Rate::quarter_second(1_000_000).unwrap(),
             forwarding_bytes: 100_000,
             expires: Instant::now() + Duration::from_secs(300),
         };
-        let pool = LocalBooks::managed(*grant.scope.instance_id.value().as_uuid(), node).unwrap();
+        LocalBooks::managed(*grant.scope.instance_id.value().as_uuid(), node).unwrap()
+    }
+    async fn start() -> Self {
+        ORIGIN.set(Instant::now());
+        let grant = fixture();
+        let (link, io) = test_peer::<Meter>().await;
+        let events = link.subscribe();
+        let pool = Self::pool(&grant);
         let (mut controller, books) =
             driver::Controller::new(link, grant.scope.control(), events, pool);
         controller.clock = now;
@@ -263,7 +266,7 @@ async fn an_unknown_write_is_never_silently_refunded() {
     let mut lab = Lab::start().await;
     let t = lab.open(Kind::Upload).await;
     let mut grant = t.schedule(Side::Upload, Traffic::File, 6).await.unwrap();
-    grant.start().unwrap();
+    let receipt = grant.start().unwrap();
     drop(t);
     yield_now().await;
     drop(grant);
@@ -278,6 +281,13 @@ async fn an_unknown_write_is_never_silently_refunded() {
         (0, 6, 6)
     );
     lab.end().await;
+    assert_eq!(
+        receipt.reconcile(usage::Proof {
+            confirmed: 6,
+            unknown: 0
+        }),
+        Err(usage::Error::State)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -340,6 +350,66 @@ async fn a_late_receipt_updates_the_final_before_return() {
     assert!(finalised.change_from(Some(&partial)).is_ok());
     assert_eq!(lab.returned().await.unused_high.get(), 3);
     lab.end().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_racing_correction_aborts_sealing_for_every_task_on_the_share() {
+    ORIGIN.set(Instant::now());
+    let grant = fixture();
+    let pool = Lab::pool(&grant);
+    let lease = Lease::new(&grant, Instant::now(), now).unwrap();
+    let mut account = account::Account::new(&pool, grant, lease).unwrap();
+    let mut receipts = std::collections::HashMap::new();
+    for _ in 0..2 {
+        let (send, rx) = oneshot::channel();
+        let id = fresh().into();
+        let intent = Intent {
+            id,
+            kind: Kind::Upload,
+            reference: account.grant.budget_ref.clone(),
+            send,
+        };
+        account.attach(&pool, Default::default(), intent).unwrap();
+        let task = rx.await.unwrap();
+        let mut write = task.schedule(Side::Upload, Traffic::File, 3).await.unwrap();
+        receipts.insert(id, write.start().unwrap());
+    }
+    // Both reports refer to the same two held entries. Read their actual
+    // traversal order so the race always changes the last one checked.
+    let report = |account: &mut account::Account| {
+        let at = Instant::now();
+        let mut deadline = at + Duration::from_secs(60);
+        let Some(Body::Report(report)) = account.next(at, &mut deadline).unwrap() else {
+            panic!("expected final evidence")
+        };
+        assert!(report.final_report);
+        account.recorded(report).unwrap();
+        report
+    };
+    let first = report(&mut account);
+    let second = report(&mut account);
+    assert_eq!(
+        (first.unknown_high.get(), second.unknown_high.get()),
+        (3, 3)
+    );
+    assert!(account.release().unwrap().is_none());
+    let proof = usage::Proof {
+        confirmed: 2,
+        unknown: 0,
+    };
+    assert!(receipts[&second.task.task_id].reconcile(proof).unwrap());
+    assert!(!account.seal(false).unwrap());
+    assert!(receipts[&first.task.task_id].reconcile(proof).unwrap());
+    assert!(account.release().unwrap().is_none());
+
+    for previous in [first, second] {
+        let update = report(&mut account);
+        assert!(update.change_from(Some(&previous)).is_ok());
+        assert_eq!(update.sequence.get(), 2);
+    }
+    let returned = account.release().unwrap().unwrap();
+    assert_eq!(returned.task_count, 2);
+    assert_eq!((returned.up.get(), returned.unused_high.get()), (4, 3));
 }
 
 #[tokio::test(start_paused = true)]
