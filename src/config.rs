@@ -4,6 +4,8 @@ use dn7_protocol::types::RelayId;
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::Path};
 
+pub(crate) const MAX_SESSIONS: usize = 128;
+
 #[cfg(unix)]
 pub(crate) use dn7_protocol::strict::{objects, optional_object as optional};
 
@@ -41,7 +43,7 @@ impl Settings {
             || self.terminal == self.admin
             || self.terminal == self.control
             || self.control == self.admin
-            || !(1..=128).contains(&self.max_sessions)
+            || !(1..=MAX_SESSIONS).contains(&self.max_sessions)
         {
             return Err("invalid listener, control address or session limit".into());
         }

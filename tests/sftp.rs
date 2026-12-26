@@ -212,6 +212,71 @@ async fn zero_cross_block_and_large_files_match_every_byte_and_list_safely() {
 }
 
 #[tokio::test]
+async fn a_full_visible_directory_can_include_a_real_private_upload() {
+    let root = Fixture::new();
+    let upload = root.grant(Operation::Upload, "draft", 3);
+    let staged = root.stage(&upload, b"abc").await;
+    for i in 0..wire::MAX_ENTRIES {
+        fs::write(root.root.join(format!("entry-{i:04}")), b"").unwrap();
+    }
+    let list = root.grant(Operation::List, "", 0);
+    let listing = root.session(&list).await.list().await.unwrap();
+    assert_eq!(listing.entries.len(), wire::MAX_ENTRIES);
+    for (i, entry) in listing.entries.iter().enumerate() {
+        assert_eq!(entry.name.as_str(), format!("entry-{i:04}"));
+    }
+    assert!(wire::encode(&listing).unwrap().len() <= wire::MAX_LIST_BYTES);
+    assert_eq!(root.remnants(), 1);
+    fs::write(root.root.join("one-too-many"), b"").unwrap();
+    assert!(matches!(
+        root.session(&list).await.list().await,
+        Err(FileError::Limit)
+    ));
+    staged.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_directory_within_the_entry_limit_must_still_fit_the_encoded_listing() {
+    let root = Fixture::new();
+    let stem = "x".repeat(235);
+    for i in 0..wire::MAX_ENTRIES {
+        fs::write(root.root.join(format!("{stem}{i:04}")), b"").unwrap();
+    }
+    let list = root.grant(Operation::List, "", 0);
+    assert!(matches!(
+        root.session(&list).await.list().await,
+        Err(FileError::Limit)
+    ));
+}
+
+#[tokio::test]
+async fn private_uploads_alone_cannot_drive_an_unbounded_scan() {
+    let root = Fixture::new();
+    let list = root.grant(Operation::List, "", 0);
+    let add_staging = || {
+        let name = format!(".dn7-upload-{}-{}", Uuid::new_v4(), Uuid::new_v4());
+        fs::write(root.root.join(name), b"").unwrap();
+    };
+    for _ in 0..128 {
+        add_staging();
+    }
+    assert!(
+        root.session(&list)
+            .await
+            .list()
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    add_staging();
+    assert!(matches!(
+        root.session(&list).await.list().await,
+        Err(FileError::Limit)
+    ));
+}
+
+#[tokio::test]
 async fn same_name_concurrent_publication_has_exactly_one_winner_and_no_overwrite() {
     let root = Fixture::new();
     let a = root.grant(Operation::Upload, "report", 3);

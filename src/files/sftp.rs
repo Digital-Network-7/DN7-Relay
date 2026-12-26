@@ -1,11 +1,12 @@
 //! One operation per already authenticated SFTP V3 subsystem. The configured
 //! starting directory is pinned. Target-side confinement and exclusive control
 //! of its namespace are additional requirements, independent of these checks.
+use crate::config::MAX_SESSIONS;
 use dn7_protocol::{
     transfer::v1::{
         self as wire, BLOCK_BYTES, Entry, EntryKind, Grant, Listing, MAX_ENTRIES, Operation, Path,
     },
-    types::ByteCount,
+    types::{ByteCount, RequestId},
 };
 use russh_sftp::{
     client::{Config, RawSftpSession, error::Error as RemoteError, rawsession::Limits},
@@ -44,16 +45,65 @@ impl From<RemoteError> for FileError {
     }
 }
 
-fn entry_name(raw: &[u8]) -> Result<Option<Path>> {
-    let name = std::str::from_utf8(raw).map_err(|_| FileError::UnsafeEntry)?;
-    if matches!(name, "." | "..") || name.starts_with(PRIVATE_PREFIX) {
-        return Ok(None);
+fn staging_suffix(suffix: &str) -> bool {
+    let Some((id, rest)) = suffix.split_at_checked(uuid::fmt::Hyphenated::LENGTH) else {
+        return false;
+    };
+    id.parse::<wire::TransferId>().is_ok()
+        && rest
+            .strip_prefix('-')
+            .is_some_and(|nonce| nonce.parse::<RequestId>().is_ok())
+}
+
+// The original raw budget includes the two dot entries. Only names in
+// our exact upload format have extra room, at most one per session slot.
+// A matching name by itself never authorizes access or removal.
+#[derive(Default)]
+struct DirectoryScan {
+    ordinary: usize,
+    private: usize,
+    name_bytes: usize,
+    dots: [bool; 2],
+}
+impl DirectoryScan {
+    fn entry_name(&mut self, raw: &[u8]) -> Result<Option<Path>> {
+        self.name_bytes = self
+            .name_bytes
+            .checked_add(raw.len())
+            .ok_or(FileError::Limit)?;
+        if self.name_bytes > wire::MAX_LIST_BYTES {
+            return Err(FileError::Limit);
+        }
+        let name = std::str::from_utf8(raw).map_err(|_| FileError::UnsafeEntry)?;
+        let private = name.strip_prefix(PRIVATE_PREFIX);
+        if let Some(suffix) = private {
+            self.private += 1;
+            if self.private > MAX_SESSIONS {
+                return Err(FileError::Limit);
+            }
+            if staging_suffix(suffix) {
+                return Ok(None);
+            }
+        }
+        self.ordinary += 1;
+        if self.ordinary > MAX_ENTRIES + 2 {
+            return Err(FileError::Limit);
+        }
+        if matches!(name, "." | "..") {
+            if std::mem::replace(&mut self.dots[name.len() - 1], true) {
+                return Err(FileError::Limit);
+            }
+            return Ok(None);
+        }
+        if private.is_some() {
+            return Ok(None);
+        }
+        let path: Path = name.parse().map_err(|_| FileError::UnsafeEntry)?;
+        if path.parts().count() != 1 {
+            return Err(FileError::UnsafeEntry);
+        }
+        Ok(Some(path))
     }
-    let path: Path = name.parse().map_err(|_| FileError::UnsafeEntry)?;
-    if path.parts().count() != 1 {
-        return Err(FileError::UnsafeEntry);
-    }
-    Ok(Some(path))
 }
 pub(crate) fn valid_root(expected: &str) -> bool {
     expected.starts_with('/')
@@ -166,7 +216,7 @@ impl Remote {
         let path = self.resolve(&grant.path, true).await?;
         let h = self.io.opendir(path.as_str()).await?.handle;
         let mut entries = Vec::new();
-        let mut seen = 0usize;
+        let mut scan = DirectoryScan::default();
         loop {
             let page = match self.io.readdir(&h).await {
                 Ok(p) => p,
@@ -177,11 +227,7 @@ impl Remote {
                 return Err(FileError::Remote);
             }
             for file in page.files {
-                seen += 1;
-                if seen > MAX_ENTRIES + 2 {
-                    return Err(FileError::Limit);
-                }
-                let Some(name) = entry_name(file.filename.as_bytes())? else {
+                let Some(name) = scan.entry_name(file.filename.as_bytes())? else {
                     continue;
                 };
                 if entries.len() >= MAX_ENTRIES {
@@ -520,8 +566,55 @@ impl Upload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_canonical_staging_names_have_extra_room_in_a_full_scan() {
+        let id = "3b2c96cd-5d27-41bb-b47e-f91c146a0d09";
+        let nonce = "1ef2f43b-9cc8-40f3-be86-85c8bb6a8cce";
+        let mut scan = DirectoryScan::default();
+        assert_eq!(scan.entry_name(b"."), Ok(None));
+        assert_eq!(scan.entry_name(b".."), Ok(None));
+        for i in 0..MAX_ENTRIES {
+            assert!(scan.entry_name(i.to_string().as_bytes()).unwrap().is_some());
+        }
+        let valid = format!("{PRIVATE_PREFIX}{id}-{nonce}");
+        assert_eq!(scan.entry_name(valid.as_bytes()), Ok(None));
+        for suffix in [
+            "private".to_owned(),
+            format!("{}-{nonce}", id.to_uppercase()),
+            format!("{id}-{}", nonce.to_uppercase()),
+            format!("{id}-{}", Uuid::nil()),
+            format!("{id}_{nonce}"),
+            format!("{id}-{nonce}.extra"),
+            format!("{}中-{nonce}", "a".repeat(35)),
+        ] {
+            let mut full = DirectoryScan {
+                ordinary: MAX_ENTRIES + 2,
+                ..Default::default()
+            };
+            let name = format!("{PRIVATE_PREFIX}{suffix}");
+            assert_eq!(full.entry_name(name.as_bytes()), Err(FileError::Limit));
+        }
+    }
+
+    #[test]
+    fn repeated_dot_entries_and_excess_raw_name_bytes_stop_the_scan() {
+        for dot in [b".".as_slice(), b".."] {
+            let mut scan = DirectoryScan::default();
+            assert_eq!(scan.entry_name(dot), Ok(None));
+            assert_eq!(scan.entry_name(dot), Err(FileError::Limit));
+        }
+        let mut scan = DirectoryScan {
+            name_bytes: wire::MAX_LIST_BYTES - 1,
+            ..Default::default()
+        };
+        assert!(scan.entry_name(b"a").unwrap().is_some());
+        assert_eq!(scan.entry_name(b"."), Err(FileError::Limit));
+    }
+
     #[test]
     fn raw_names_must_be_valid_without_lossy_replacement() {
+        let mut scan = DirectoryScan::default();
         for bytes in [
             b"x\xff".as_slice(),
             b"a/b",
@@ -529,14 +622,17 @@ mod tests {
             b"a\\b",
             b"\xed\xa0\x80",
         ] {
-            assert_eq!(entry_name(bytes), Err(FileError::UnsafeEntry));
+            assert_eq!(scan.entry_name(bytes), Err(FileError::UnsafeEntry));
         }
         for reserved in [b".".as_slice(), b"..", b".dn7-upload-private"] {
-            assert_eq!(entry_name(reserved), Ok(None));
+            assert_eq!(scan.entry_name(reserved), Ok(None));
         }
         let original = "第七网络%2F";
         assert_eq!(
-            entry_name(original.as_bytes()).unwrap().unwrap().as_str(),
+            scan.entry_name(original.as_bytes())
+                .unwrap()
+                .unwrap()
+                .as_str(),
             original
         );
     }
